@@ -7,9 +7,8 @@ workspace strip, system tray, or row of settings buttons. Just your windows.
 
 ## How it feels
 
-- **Windows behave like browser tabs.** Use `Super+w` for Sway's tabbed layout.
-  Both tab strips support click to select, scroll to switch, and middle-click
-  to close. `Super+e` returns to tiling.
+- **Windows behave like browser tabs.** Scroll over the tab strip to switch
+  tabs or middle-click a tab to close it.
 - **Vivaldi stays out of the way.** One unstacked tab hides the whole browser
   header. More tabs bring it back. Favicons stay grayscale until you hover the
   tab strip, when their colors return.
@@ -20,8 +19,6 @@ workspace strip, system tray, or row of settings buttons. Just your windows.
 - **Foot matches the desktop.** A dark, plain terminal with minimal window
   borders. The first terminal starts `time.sh`, putting the time and free space
   in its title; another updater is never started while one is already running.
-- **Keyboard and mouse both work.** Numbered workspaces, US/RU layout switching,
-  middle-button workspace flicks, screenshots and screen recording are built in.
 
 You keep track of your workspaces yourself. There is no always-visible workspace
 map, network icon, volume widget, or Bluetooth menu. Open controls from a terminal
@@ -48,24 +45,29 @@ when prompted. Close Vivaldi for its preferences to be applied. Then log out and
 back in for the desktop environment and input permissions to take effect.
 Rerun the same command for updates. Existing configurations are backed up.
 
-## A few controls
+## Custom Sway controls
+
+`Super` is the modifier used here. For the standard shortcuts, see
+[Sway's default keybindings](https://github.com/swaywm/sway/blob/master/config.in#L59).
 
 | Action | Control |
 | --- | --- |
-| Open Foot | `Super+Enter` |
-| Open the launcher | `Super+d` |
-| Switch workspace | `Super+1` … `Super+0` |
-| Move a window to a workspace | `Super+Shift+1` … `Super+Shift+0` |
-| Tabbed windows / tiled windows | `Super+w` / `Super+e` |
-| First / last tab in the active tabbed or stacked group | `Super+Home` / `Super+End` |
-| Move the current tab to the start / end of its group | `Super+Shift+Home` / `Super+Shift+End` |
-| Find a tmux session's Foot window | `Super+t` |
-| Focus a window | `Super+Arrow` or `Super+h/j/k/l` |
+| Switch to the previous / next tab | Scroll up / down over the tab strip |
 | Close a tab or window | Middle-click its tab or window border |
-| Fullscreen | `Super+f` |
-| Screenshot output / window / area to clipboard | `Shift+Print` / `Shift+Alt+Print` / `Shift+Ctrl+Print` |
-| Record screen / selected area | `Super+Shift+Print` / `Super+Shift+Alt+Print` |
+| Focus the first / last tab in the active tabbed or stacked group | `Super+Home` / `Super+End` |
+| Move the current tab to the first / last position in its group | `Super+Shift+Home` / `Super+Shift+End` |
+| Find and focus an open tmux session's Foot window | `Super+t` |
+| Switch to the next / previous workspace | Hold the middle button away from tabs and borders, then flick left / right |
+| Click by tapping | Tap the touchpad |
+| Switch between US and Russian keyboard layouts | `Alt+Shift` or `Ctrl+Space` |
+| Use an additional Super key | `Caps Lock` |
+| Copy a screenshot of the current display / focused window / selected area | `Shift+Print` / `Shift+Alt+Print` / `Shift+Ctrl+Print` |
+| Record the screen / a selected area to `~/Videos` | `Super+Shift+Print` / `Super+Shift+Alt+Print` |
 | Stop recording | `Super+Shift+F9` |
+| Pin / unpin a floating window across workspaces on its display | `Super+Shift+F10` |
+| Pause cmus playback | `Super+F11` |
+| Lock the screen | `Super+F12` |
+| Raise / lower output volume by 5% | `Super` + keypad `+` / `-` |
 
 The GIF uses real Vivaldi and Foot windows on an isolated **1368×800** display.
 Its recording source is [record-demo.py](scripts/record-demo.py). The browser CSS
