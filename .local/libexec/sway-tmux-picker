@@ -1,0 +1,237 @@
+#!/usr/bin/env python3
+"""Open rofi locally and focus a Foot window attached to a tmux session."""
+
+import fcntl
+import json
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import sys
+import tempfile
+import time
+
+
+CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "dotfiles" / "tmux-source"
+CACHE = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "sway-tmux-picker" / "sessions.json"
+SESSION_COMMAND = ["tmux", "list-sessions", "-F", "#{session_activity}\t#{session_name}"]
+
+
+def configured_source():
+    try:
+        source = CONFIG.read_text().strip()
+    except FileNotFoundError:
+        return ""
+    if source.startswith("-") or any(char.isspace() for char in source):
+        raise ValueError(f"Use one SSH destination in {CONFIG}.")
+    return source
+
+
+def read_roster(source):
+    try:
+        cache = json.loads(CACHE.read_text())
+        if isinstance(cache, dict) and cache.get("source") == source:
+            names = cache.get("names")
+            if isinstance(names, list) and all(isinstance(name, str) and name for name in names):
+                return names
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def list_sessions(source=""):
+    command = SESSION_COMMAND
+    if source:
+        command = [
+            "ssh", "-nT", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
+            "-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "ConnectTimeout=3",
+            "--", source, shlex.join(command),
+        ]
+    result = subprocess.run(command, capture_output=True, text=True, timeout=5)
+    if result.returncode:
+        if not source and result.returncode == 1:
+            return []
+        result.check_returncode()
+    sessions = []
+    for line in result.stdout.splitlines():
+        activity, name = line.split("\t", 1)
+        sessions.append((name, int(activity)))
+    sessions.sort(key=lambda session: (session[0] != "controller", -session[1], session[0]))
+    return [name for name, _ in sessions]
+
+
+def refresh_roster(source):
+    CACHE.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with CACHE.with_suffix(".lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        names = list_sessions(source)
+        with tempfile.NamedTemporaryFile(mode="w", dir=CACHE.parent, delete=False) as stage:
+            json.dump({"source": source, "names": names}, stage)
+            staged = Path(stage.name)
+        staged.replace(CACHE)
+
+
+def refresh_if_stale(have_roster):
+    if have_roster:
+        try:
+            if time.time() - CACHE.stat().st_mtime < 5:
+                return
+        except OSError:
+            pass
+    try:
+        subprocess.Popen(
+            [sys.executable, __file__, "--refresh"], stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+        )
+    except OSError:
+        pass
+
+
+def sway(*args):
+    return json.loads(subprocess.check_output(
+        ["swaymsg", "-r", *args], text=True, stderr=subprocess.DEVNULL, timeout=2,
+    ))
+
+
+def foot_windows(node):
+    if node.get("name") == "__i3_scratch":
+        return
+    if node.get("app_id") == "foot":
+        yield node
+    children = {child["id"]: child for child in node["nodes"] + node["floating_nodes"]}
+    for child_id in node["focus"]:
+        if child_id in children:
+            yield from foot_windows(children.pop(child_id))
+    for child in children.values():
+        yield from foot_windows(child)
+
+
+def local_attachments(foot_pids):
+    if not foot_pids:
+        return {}
+    result = subprocess.run(
+        ["tmux", "list-clients", "-F", "#{client_pid}\t#{session_name}"],
+        capture_output=True, text=True, timeout=2,
+    )
+    attachments = {}
+    for row in result.stdout.splitlines():
+        pid_text, name = row.split("\t", 1)
+        pid = int(pid_text)
+        while pid > 1 and pid not in foot_pids:
+            try:
+                stat = (Path("/proc") / str(pid) / "stat").read_text()
+                pid = int(stat.rsplit(")", 1)[1].split()[1])
+            except (OSError, IndexError, ValueError):
+                break
+        if pid in foot_pids:
+            attachments.setdefault(pid, []).append(name)
+    # A shared Foot server PID may have clients in several sessions.
+    return {pid: names[0] for pid, names in attachments.items() if len(set(names)) == 1}
+
+
+def remote_attachment(pid):
+    try:
+        args = (Path("/proc") / str(pid) / "cmdline").read_bytes().rstrip(b"\0").split(b"\0")
+    except OSError:
+        return None
+    for command, name, host in zip(args, args[1:], args[2:]):
+        if command.rsplit(b"/", 1)[-1] == b"tmux-remote-attach" and name and host:
+            return os.fsdecode(name), os.fsdecode(host)
+    return None
+
+
+def session_tiles(source, known_names):
+    windows = list(foot_windows(sway("-t", "get_tree")))
+    local = {} if source else local_attachments({window["pid"] for window in windows})
+    tiles = {}
+    titled = {}
+    for window in windows:
+        pid = window["pid"]
+        remote = remote_attachment(pid)
+        if remote:
+            name, host = remote
+            if host == source:
+                tiles.setdefault(name, window["id"])
+        elif pid in local:
+            tiles.setdefault(local[pid], window["id"])
+        elif (title := window.get("name")) in known_names:
+            titled.setdefault(title, window["id"])
+    return titled | tiles
+
+
+def notify(detail):
+    subprocess.run(
+        ["notify-send", "--app-name=tmux session search", "--transient", "--",
+         "tmux session search", detail],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2,
+    )
+
+
+def focus():
+    source = configured_source()
+    roster = read_roster(source) if source else list_sessions()
+    tiles = session_tiles(source, set(roster or []))
+    # Freeze the displayed list so a completed refresh cannot move a selection.
+    choices = sorted(dict.fromkeys([*(roster or []), *tiles]), key=lambda name: name != "controller")
+    if not choices:
+        if source:
+            refresh_if_stale(roster is not None)
+        raise ValueError("No tmux sessions with Foot windows are available.")
+    rows = ["".join(char if char.isprintable() else " " for char in name) for name in choices]
+    environment = os.environ.copy()
+    environment.pop("DISPLAY", None)
+    with subprocess.Popen(
+        ["timeout", "--foreground", "60s", "rofi", "-dmenu", "-terminal", "foot",
+         "-p", "Find tmux session", "-matching", "fuzzy", "-sort", "-sorting-method", "fzf",
+         "-selected-row", "0", "-no-custom", "-format", "i"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=environment,
+    ) as picker:
+        if source:
+            refresh_if_stale(roster is not None)
+        output, _ = picker.communicate("\n".join(rows) + "\n")
+    if picker.returncode in (1, 124):
+        return
+    index = output.strip()
+    if picker.returncode or not index.isdecimal() or int(index) >= len(choices):
+        raise ValueError("The session picker returned an invalid selection.")
+    selected = int(index)
+    container = session_tiles(source, set(choices)).get(choices[selected])
+    if container is None:
+        raise ValueError(f"{rows[selected]} has no open Foot window.")
+    reply = sway(f'[con_id={int(container)} app_id="^foot$"] focus')
+    if not reply or not all(item.get("success") for item in reply):
+        raise ValueError(f"Sway could not bring {rows[selected]} into view.")
+
+
+def main():
+    try:
+        if sys.argv[1:] == ["--refresh"]:
+            source = configured_source()
+            if source:
+                refresh_roster(source)
+        elif not sys.argv[1:]:
+            runtime = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+            with (runtime / "sway-tmux-picker.lock").open("a") as lock:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return 0
+                focus()
+        else:
+            return 2
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        if not sys.argv[1:]:
+            detail = str(error) if isinstance(error, ValueError) else "Could not open the tmux session picker."
+            try:
+                notify(detail)
+            except (OSError, subprocess.SubprocessError):
+                print(detail, file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

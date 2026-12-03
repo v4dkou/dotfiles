@@ -4,8 +4,10 @@ set -e
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_CONFIG="$REPO_DIR/.config"
 REPO_LOCAL_BIN="$REPO_DIR/.local/bin"
+REPO_LOCAL_LIBEXEC="$REPO_DIR/.local/libexec"
 HOME_CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}"
 HOME_LOCAL_BIN="$HOME/.local/bin"
+HOME_LOCAL_LIBEXEC="$HOME/.local/libexec"
 INPUT_GROUP_ADDED=${DOTFILES_INPUT_GROUP_ADDED:-0}
 BROWSER_DEFERRED=0
 
@@ -58,7 +60,29 @@ install_local_bins() {
     link_path "$REPO_DIR/time.sh" "$HOME_LOCAL_BIN/dotfiles-time" "terminal clock"
 }
 
+install_workstation_helpers() {
+    mkdir -p "$HOME_LOCAL_LIBEXEC"
+    local source name
+    for source in "$REPO_LOCAL_LIBEXEC"/*; do
+        [ -f "$source" ] || continue
+        name=$(basename "$source")
+        link_path "$source" "$HOME_LOCAL_LIBEXEC/$name" "$name"
+    done
+}
+
+if [ "${1:-}" = "--tools-only" ]; then
+    if [ "$#" -ne 1 ]; then
+        printf 'Usage: %s --tools-only\n' "$0" >&2
+        exit 2
+    fi
+    mkdir -p "$HOME_LOCAL_BIN"
+    link_path "$REPO_LOCAL_BIN/sway-focus-tab" "$HOME_LOCAL_BIN/sway-focus-tab" "Sway tab navigation"
+    install_workstation_helpers
+    exit 0
+fi
+
 install_local_bins
+install_workstation_helpers
 python3 "$REPO_DIR/scripts/install-desktop.py" "$REPO_DIR" || {
     result=$?
     if [ "$result" -ne 3 ]; then

@@ -1,0 +1,85 @@
+#!/usr/bin/env python3
+"""Focus or move a tab at either edge of the active Sway group."""
+
+import json
+import subprocess
+import sys
+
+
+def focused_path(node):
+    if node["focused"]:
+        return [node]
+    for child in node["nodes"] + node["floating_nodes"]:
+        path = focused_path(child)
+        if path:
+            return [node, *path]
+    return []
+
+
+def last_focused_child(node):
+    children = node["nodes"]
+    by_id = {child["id"]: child for child in children}
+    return next((by_id[child_id] for child_id in node["focus"] if child_id in by_id), children[0])
+
+
+def last_focused_leaf(node):
+    while node["nodes"]:
+        node = last_focused_child(node)
+    return node
+
+
+def active_group(path):
+    for index in range(len(path) - 1, -1, -1):
+        group = path[index]
+        tabs = group["nodes"]
+        if group["layout"] not in ("tabbed", "stacked") or not tabs:
+            continue
+        child = path[index + 1] if index + 1 < len(path) else last_focused_child(group)
+        if child in tabs:
+            return tabs, child
+    return None
+
+
+def move_commands(tabs, tab, edge, focused):
+    index = tabs.index(tab)
+    neighbors = tabs[:index][::-1] if edge == 0 else tabs[index + 1:]
+    if not neighbors:
+        return []
+    selector = f'[con_id={tab["id"]}]'
+    # Swapping adjacent tabs keeps the other tabs in order and intact.
+    commands = [f'{selector} swap container with con_id {other["id"]}' for other in neighbors]
+    if mode := tab["fullscreen_mode"]:
+        # Sway's swap would transfer fullscreen status to the other tab.
+        scope = " global" if mode == 2 else ""
+        commands.insert(0, f"{selector} fullscreen disable{scope}")
+        commands.append(f"{selector} fullscreen enable{scope}")
+    commands.append(f'[con_id={focused["id"]}] focus')
+    return commands
+
+
+def main():
+    arguments = sys.argv[1:]
+    move = arguments[:1] == ["move"]
+    if move:
+        arguments = arguments[1:]
+    if arguments not in (["first"], ["last"]):
+        return 2
+    edge = 0 if arguments[0] == "first" else -1
+    tree = json.loads(subprocess.check_output(["swaymsg", "-r", "-t", "get_tree"], timeout=2))
+    path = focused_path(tree)
+    group = active_group(path)
+    if group is None:
+        return 0
+    tabs, tab = group
+    if move:
+        commands = move_commands(tabs, tab, edge, path[-1])
+    else:
+        target = last_focused_leaf(tabs[edge])
+        commands = [] if target["focused"] else [f'[con_id={target["id"]}] focus']
+    if commands:
+        return subprocess.run(["swaymsg", "-q", "; ".join(commands)], timeout=2).returncode
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

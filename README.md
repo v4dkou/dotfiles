@@ -57,6 +57,9 @@ Rerun the same command for updates. Existing configurations are backed up.
 | Switch workspace | `Super+1` … `Super+0` |
 | Move a window to a workspace | `Super+Shift+1` … `Super+Shift+0` |
 | Tabbed windows / tiled windows | `Super+w` / `Super+e` |
+| First / last tab in the active tabbed or stacked group | `Super+Home` / `Super+End` |
+| Move the current tab to the start / end of its group | `Super+Shift+Home` / `Super+Shift+End` |
+| Find a tmux session's Foot window | `Super+t` |
 | Focus a window | `Super+Arrow` or `Super+h/j/k/l` |
 | Close a tab or window | Middle-click its tab or window border |
 | Fullscreen | `Super+f` |
@@ -67,3 +70,36 @@ Rerun the same command for updates. Existing configurations are backed up.
 The GIF uses real Vivaldi and Foot windows on an isolated **1368×800** display.
 Its recording source is [record-demo.py](scripts/record-demo.py). The browser CSS
 also has a separate [visual regression check](scripts/verify-vivaldi.sh).
+
+## Workstation tools
+
+`Super+t` opens a local rofi menu for the local tmux server. To use a remote
+server, put its SSH destination in `~/.config/dotfiles/tmux-source` and give
+each remote Foot window a fixed title matching its tmux session name. The
+remote session order refreshes in the background.
+
+Run `./setup.sh --tools-only` from a checkout to link these helpers on an
+existing Sway desktop or tmux host.
+
+### Agent inquiries
+
+Use `~/.local/libexec/msga-controller-inquiry` on the tmux host as the handler
+in MSGA or from another caller. It accepts plain text on stdin, opens a rofi
+session picker, and checks that the selected tmux session has a single
+available Claude or Codex pane. If the tmux host has the `surface` skill
+installed, the inquiry also asks the agent to bring forward the relevant work
+session.
+
+```sh
+printf '%s\n' 'Summarize the current changes.' | ~/.local/libexec/msga-controller-inquiry
+```
+
+The handler reports delivery or queue acceptance on stdout. Escape prints
+`MSGA inquiry cancelled.` and exits successfully. `--roster` lists session
+names as JSON. `--check` reports the foreground agent and composer state in
+the `controller` session. Install `python3-websockets` on the tmux host to
+queue inquiries for Codex sessions with a draft.
+
+When tmux and Sway run on separate machines, put the Sway PC's SSH destination
+in `~/.config/dotfiles/msga-desktop` on the tmux host. Both `msga-desktop` and
+`tmux-source` respect `XDG_CONFIG_HOME`.
