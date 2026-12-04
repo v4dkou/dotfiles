@@ -201,11 +201,16 @@ def foreground_agent(session):
 
 def claude_sections(lines):
     rails = [i for i, line in enumerate(lines) if re.fullmatch(r"─{6,}", line)]
-    if len(rails) >= 2 and len(lines) - rails[-1] <= 8:
-        above, bottom = rails[-2:]
-        draft = [line for line in lines[above + 1 : bottom] if line]
-        if draft and draft[0].startswith("❯"):
-            return lines[:above], draft
+    if not rails or len(lines) - rails[-1] > 8:
+        return [], []
+    bottom = rails[-1]
+    for above in range(bottom - 1, -1, -1):
+        # Named Claude sessions put their title in the top divider.
+        if re.fullmatch(r"─{6,}(?: \S(?:.*\S)? ─+)?", lines[above]):
+            draft = [line for line in lines[above + 1 : bottom] if line]
+            if draft and draft[0].startswith("❯"):
+                return lines[:above], draft
+            break
     return [], []
 
 
