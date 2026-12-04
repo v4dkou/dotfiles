@@ -94,6 +94,9 @@ if not any(node["id"] == container and node.get("name") == name
 """
 ANSI = re.compile(r"\x1b\[[0-9;:]*m")
 DIM = re.compile(r"^\s*\x1b\[(?:[0-9]+[;:])*2(?:[;:][0-9]+)*m")
+CLAUDE_SUGGESTION = re.compile(
+    r"\s*(?:\x1b\[(?:0|22)m\s*)*\x1b\[2m[^\x1b]+(?:\x1b\[(?:0|22)m)?\s*"
+)
 CODEX_PASTE = re.compile(r"\[Pasted Content (\d+) chars\]")
 
 
@@ -232,10 +235,16 @@ def capture_composer(agent):
     styled = tmux("capture-pane", "-ep", "-t", agent.pane).splitlines()
     lines = [ANSI.sub("", line).strip() for line in styled]
     if agent.name == "claude":
-        _, composer = claude_sections(lines)
-        if composer:
-            return " ".join(composer)[1:].strip()
-        return None
+        published, composer = claude_sections(lines)
+        if not composer:
+            return None
+        prompt = " ".join(composer)[1:].strip()
+        if len(composer) == 1 and not prompt.startswith(("[Pasted ", "[Image ")):
+            # An unaccepted suggestion fills the prompt row with a single faint span.
+            raw = styled[len(published) + 1].partition("❯")[2]
+            if CLAUDE_SUGGESTION.fullmatch(raw):
+                return ""
+        return prompt
 
     visible = [index for index, line in enumerate(lines) if line]
     for i in reversed(visible[-9:]):
