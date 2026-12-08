@@ -3,8 +3,8 @@
 
 first|last         focus the tab at an edge
 move first|last    move the focused tab to an edge
-prev|next          focus the neighbouring tab, wrapping like Sway's
-                   scroll-over-title-bar `focus prev|next`
+prev|next          focus the neighbouring tab, stopping at the edges like
+                   Sway's built-in scroll over a title bar
 """
 
 import json
@@ -80,7 +80,7 @@ def main():
     tabs, tab = group
     if arguments[0] in ("prev", "next"):
         step = -1 if arguments[0] == "prev" else 1
-        index = (tabs.index(tab) + step) % len(tabs)
+        index = min(max(tabs.index(tab) + step, 0), len(tabs) - 1)
     else:
         index = 0 if arguments[0] == "first" else -1
     if move:
