@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""Focus or move a tab at either edge of the active Sway group."""
+"""Focus or move a tab in the active Sway tabbed/stacked group.
+
+first|last         focus the tab at an edge
+move first|last    move the focused tab to an edge
+prev|next          focus the neighbouring tab, wrapping like Sway's
+                   scroll-over-title-bar `focus prev|next`
+"""
 
 import json
 import subprocess
@@ -62,19 +68,25 @@ def main():
     move = arguments[:1] == ["move"]
     if move:
         arguments = arguments[1:]
-    if arguments not in (["first"], ["last"]):
+    if arguments not in (["first"], ["last"], ["prev"], ["next"]) or (
+        move and arguments[0] in ("prev", "next")
+    ):
         return 2
-    edge = 0 if arguments[0] == "first" else -1
     tree = json.loads(subprocess.check_output(["swaymsg", "-r", "-t", "get_tree"], timeout=2))
     path = focused_path(tree)
     group = active_group(path)
     if group is None:
         return 0
     tabs, tab = group
-    if move:
-        commands = move_commands(tabs, tab, edge, path[-1])
+    if arguments[0] in ("prev", "next"):
+        step = -1 if arguments[0] == "prev" else 1
+        index = (tabs.index(tab) + step) % len(tabs)
     else:
-        target = last_focused_leaf(tabs[edge])
+        index = 0 if arguments[0] == "first" else -1
+    if move:
+        commands = move_commands(tabs, tab, index, path[-1])
+    else:
+        target = last_focused_leaf(tabs[index])
         commands = [] if target["focused"] else [f'[con_id={target["id"]}] focus']
     if commands:
         return subprocess.run(["swaymsg", "-q", "; ".join(commands)], timeout=2).returncode
