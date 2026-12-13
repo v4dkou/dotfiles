@@ -15,6 +15,7 @@ crashed. restore reads the newest record of an earlier boot, so it gives the sam
 it runs.
 """
 import argparse
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -301,6 +302,13 @@ def skip_codex_update(name):
 
 
 def restore(args):
+    STATE.mkdir(parents=True, exist_ok=True)
+    lock = open(STATE / "restore.lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        log("another restore is running")
+        return
     marker = STATE / "restored" / boot_id()
     if args.once_per_boot and marker.exists():
         log("already restored in this boot")
@@ -312,7 +320,7 @@ def restore(args):
         if missing:
             sys.exit("not in the record: " + " ".join(missing))
         sessions = [s for s in sessions if s["name"] in args.only]
-    log(f"record {path} ({data.get('saved', '?')}): {len(sessions)} sessions")
+    log(f"{time.strftime('%F %T')} record {path} ({data.get('saved', '?')}): {len(sessions)} sessions")
     live = {s["id"]: s for s in running_sessions()}
     have = set(tmux_sessions())
     todo = []
@@ -326,38 +334,58 @@ def restore(args):
             log(f"  start     {s['name']}  {s['kind']} {s['id']}  {s['cwd']}")
     if args.dry_run:
         return
-    marker.parent.mkdir(parents=True, exist_ok=True)
-    marker.touch()  # before starting anything: a Sway restart mid-way must not start a second round
-    for f in marker.parent.iterdir():
-        if f != marker and f.stat().st_mtime < time.time() - 90 * 86400:
-            f.unlink(missing_ok=True)
+    failed = []
     for i, s in enumerate(todo):
-        cwd = s["cwd"] if os.path.isdir(s["cwd"]) else str(HOME)
-        cmd = resume_command(s)
-        r = subprocess.run(["tmux", "new-session", "-d", "-s", s["name"], "-c", cwd, "-e", "COLORTERM=truecolor", cmd],
-                           capture_output=True, text=True, timeout=10)
-        if r.returncode:
-            log(f"  FAILED    {s['name']}: {r.stderr.strip()}")
-            continue
-        log(f"  started   {s['name']}")
-        if s["kind"] == "codex":
-            skip_codex_update(s["name"])
+        # One slow or failing session must never stop the rest: right after boot the load is high and
+        # tmux can take many seconds to answer.
+        try:
+            cwd = s["cwd"] if os.path.isdir(s["cwd"]) else str(HOME)
+            r = subprocess.run(["tmux", "new-session", "-d", "-s", s["name"], "-c", cwd, "-e", "COLORTERM=truecolor",
+                                resume_command(s)], capture_output=True, text=True, timeout=90)
+            if r.returncode and s["name"] not in tmux_sessions():
+                raise RuntimeError(r.stderr.strip() or f"exit {r.returncode}")
+            log(f"  {time.strftime('%T')} started   {s['name']}")
+            if s["kind"] == "codex":
+                skip_codex_update(s["name"])
+            if not args.no_layout:
+                show_windows(["open", "--host", "local", s["name"]], timeout=60)  # visible as soon as it starts
+        except Exception as e:
+            failed.append(s["name"])
+            log(f"  {time.strftime('%T')} FAILED    {s['name']}: {e}")
         if i + 1 < len(todo):
             time.sleep(args.gap)  # crashes here are memory livelocks; don't start everything at once
-    snapshot()
+    try:
+        snapshot()
+    except Exception as e:
+        log(f"  snapshot failed: {e}")
     if not args.no_layout:
-        show_windows()
+        show_windows(["open", "--host", "local"])
+        show_windows(["layout"])
+    if failed:
+        log(f"  {len(failed)} failed: {' '.join(failed)}; run `agent-sessions restore` again to retry them")
+    else:
+        # Written only once everything started, so a run cut short by a crash is retried at the next login.
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.touch()
+        for f in marker.parent.iterdir():
+            if f != marker and f.stat().st_mtime < time.time() - 90 * 86400:
+                f.unlink(missing_ok=True)
+    log(f"{time.strftime('%F %T')} restore done")
 
 
 # ------------------------------------------------------------------ windows
-def show_windows():
-    """Hand the restored sessions to this machine's Sway, if it has one (tmux-windows does the layout)."""
+def show_windows(args, timeout=300):
+    """Hand restored sessions to this machine's Sway, if it has one (tmux-windows does the layout)."""
     windows = HOME / ".local/bin/tmux-windows"
     if not windows.exists():
         return
-    for args in (["open", "--host", "local"], ["layout"]):
-        r = subprocess.run([str(windows), *args], capture_output=True, text=True, timeout=300)
-        log(f"  tmux-windows {' '.join(args)}: {(r.stdout + r.stderr).strip() or 'ok'}")
+    try:
+        r = subprocess.run([str(windows), *args], capture_output=True, text=True, timeout=timeout)
+        out = (r.stdout + r.stderr).strip()
+        if r.returncode or args[0] == "layout":
+            log(f"  tmux-windows {' '.join(args)}: {out or 'ok'} (exit {r.returncode})")
+    except Exception as e:
+        log(f"  tmux-windows {' '.join(args)}: {e}")
 
 
 # ------------------------------------------------------------------ main
