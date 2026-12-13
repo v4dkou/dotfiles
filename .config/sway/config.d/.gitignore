@@ -1,0 +1,2 @@
+# Per-machine Sway settings (outputs, local overrides) that stay out of the repo.
+/local*.conf

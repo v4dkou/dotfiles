@@ -1,0 +1,28 @@
+# Optional (setup.sh --enable wayvnc). Per-machine settings live in ~/.config/wayvnc:
+#   config  wayvnc's own config (address, auth, TLS keys); never in this repo
+#   env     WAYVNC=/path/to/wayvnc (default: from PATH), WAYVNC_OUTPUT=HDMI-A-1,
+#           and LD_LIBRARY_PATH for a build under ~/.local/opt
+[Unit]
+Description=Share the active Sway desktop with WayVNC
+Documentation=https://github.com/any1/wayvnc
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+Environment=WAYVNC=wayvnc
+EnvironmentFile=-%h/.config/wayvnc/env
+ExecStart=/bin/sh -c 'exec "$WAYVNC" --config="$HOME/.config/wayvnc/config" ${WAYVNC_OUTPUT:+--output="$WAYVNC_OUTPUT"} --max-fps=30 --render-cursor --log-level=info'
+Restart=on-failure
+RestartSec=3
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=%t
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictSUIDSGID=true
+
+[Install]
+WantedBy=graphical-session.target

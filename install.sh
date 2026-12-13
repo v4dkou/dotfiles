@@ -69,33 +69,31 @@ install_requirements
 
 repo_url=${DOTFILES_REPO_URL:-https://github.com/v4dkou/dotfiles.git}
 ref=${DOTFILES_REF:-master}
-data_dir="${XDG_DATA_HOME:-$HOME/.local/share}/dotfiles"
-repository="$data_dir/repository.git"
 git check-ref-format "refs/heads/$ref" >/dev/null
-mkdir -p "$data_dir/checkouts"
 
-if [[ ! -e $repository ]]; then
-    git clone --bare "$repo_url" "$repository"
+# Configs link into a normal clone, so a pull applies to every machine at once.
+# An existing clone of this repository in ~/dotfiles or ~/.dotfiles is reused.
+repo_key() {
+    sed -E 's#^(https?://|ssh://)?(git@)?##; s#:#/#; s#\.git/?$##' <<<"$1"
+}
+dir=${DOTFILES_DIR:-}
+if [[ -z $dir ]]; then
+    for candidate in "$HOME/dotfiles" "$HOME/.dotfiles"; do
+        origin=$(git -C "$candidate" remote get-url origin 2>/dev/null) || continue
+        if [[ $(repo_key "$origin") == "$(repo_key "$repo_url")" ]]; then
+            dir=$candidate
+            break
+        fi
+    done
 fi
-if [[ $(git --git-dir="$repository" remote get-url origin) != "$repo_url" ]]; then
-    printf 'Existing installer repository has a different origin: %s\n' "$repository" >&2
-    exit 1
+dir=${dir:-$HOME/.dotfiles}
+if [[ ! -e $dir ]]; then
+    git clone --branch "$ref" "$repo_url" "$dir"
+elif [[ -n $(git -C "$dir" status --porcelain) ]] ||
+    [[ $(git -C "$dir" symbolic-ref --short -q HEAD) != "$ref" ]]; then
+    printf 'Keeping %s as it is: it has local changes or is not on %s.\n' "$dir" "$ref" >&2
+else
+    git -C "$dir" pull --ff-only origin "$ref"
 fi
-git --git-dir="$repository" fetch --no-tags origin \
-    "+refs/heads/$ref:refs/remotes/origin/$ref"
-revision=$(git --git-dir="$repository" rev-parse --verify "refs/remotes/origin/$ref^{commit}")
-checkout="$data_dir/checkouts/$revision"
-
-# Keep the installed source on disk so configuration symlinks remain valid.
-# Each revision gets a worktree; existing checkouts and edits are preserved.
-if [[ ! -e $checkout ]]; then
-    git --git-dir="$repository" worktree add --detach "$checkout" "$revision"
-fi
-if [[ $(git -C "$checkout" rev-parse HEAD) != "$revision" ]] ||
-    [[ -n $(git -C "$checkout" status --porcelain --untracked-files=all) ]]; then
-    printf 'Installed checkout has local changes; preserved it at %s\n' "$checkout" >&2
-    exit 1
-fi
-git -C "$checkout" merge-base --is-ancestor "refs/remotes/origin/$ref" HEAD
-printf 'Applying dotfiles from GitHub (%s).\n' "${revision:0:12}"
-exec bash "$checkout/setup.sh"
+printf 'Applying dotfiles from %s (%s).\n' "$dir" "$(git -C "$dir" rev-parse --short HEAD)"
+exec bash "$dir/setup.sh" "$@"

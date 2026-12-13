@@ -1,0 +1,109 @@
+#!/usr/bin/env python3
+"""Red tmux tabs on every desktop that shows the session, with read status shared between them.
+
+  tmux-alert hook          Claude/Codex hook: ring the bell in this agent's tmux pane
+  tmux-alert ring NAME     tmux alert-bell hook: mark NAME unread, turn its tab red everywhere
+  tmux-alert seen NAME     a desktop focused NAME's red tab: mark it read, clear it everywhere
+  tmux-alert unread        names with an alert nobody has seen yet (desktops ask when they open windows)
+
+Desktops are found from the tmux clients attached to the session: a client started over SSH
+belongs to the desktop it came from, any other client to this machine's own Sway. Each one gets
+`tmux-windows urgent`. A desktop that opens the session later reads `unread`.
+"""
+import fcntl
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import time
+
+NAME = re.compile(r"^[A-Za-z0-9_-]+$")
+STATE = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "tmux-alert"
+UNREAD = STATE / "unread"
+RUNTIME = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+WINDOWS = os.path.expanduser("~/.local/bin/tmux-windows")
+
+
+def tmux(*args):
+    return subprocess.run(["tmux", *args], capture_output=True, text=True, timeout=5)
+
+
+def desktops(name):
+    """{(ssh destination or "local", this host's address as that desktop knows it)} for NAME's clients."""
+    found = set()
+    for pid in tmux("list-clients", "-t", "=" + name, "-F", "#{client_pid}").stdout.split():
+        try:
+            env = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
+        except OSError:
+            continue
+        conn = next((e[15:].decode().split() for e in env if e.startswith(b"SSH_CONNECTION=")), None)
+        if conn and len(conn) == 4 and conn[0] not in ("127.0.0.1", "::1"):
+            found.add((f"{os.environ.get('USER') or os.getlogin()}@{conn[0]}", conn[2]))
+        else:
+            found.add(("local", "local"))
+    return found
+
+
+def push(name, state):
+    for dest, me in desktops(name):
+        argv = ["tmux-windows", "urgent", me, name, state]
+        if dest == "local":
+            subprocess.run([WINDOWS, *argv[1:]], timeout=15, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            continue
+        # One shared connection per desktop, so a burst of alerts doesn't hit sshd's MaxStartups.
+        safe = re.sub(r"[^A-Za-z0-9_.-]", "_", dest)
+        with (RUNTIME / f"tmux-alert.{safe}.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            subprocess.run(["timeout", "15", "ssh", "-nT", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5",
+                            "-o", "ControlMaster=auto", "-o", f"ControlPath={RUNTIME}/tmux-alert.{safe}.ssh",
+                            "-o", "ControlPersist=10m", dest, f".local/bin/{' '.join(argv)}"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def main():
+    args = sys.argv[1:]
+    cmd = args[0] if args else ""
+    if cmd == "hook":
+        pane = os.environ.get("TMUX_PANE")
+        if pane:
+            tty = tmux("display", "-p", "-t", pane, "#{pane_tty}").stdout.strip()
+            if tty and os.access(tty, os.W_OK):
+                with open(tty, "w") as t:
+                    t.write("\a")
+        return 0
+    if cmd == "unread":
+        live = set(tmux("list-sessions", "-F", "#{session_name}").stdout.split())
+        for f in sorted(UNREAD.glob("*")) if UNREAD.is_dir() else []:
+            if f.name in live:
+                print(f.name)
+            else:
+                f.unlink(missing_ok=True)
+        return 0
+    if cmd not in ("ring", "seen") or len(args) != 2 or not NAME.match(args[1]):
+        print(__doc__.strip(), file=sys.stderr)
+        return 2
+    name = args[1]
+    UNREAD.mkdir(parents=True, exist_ok=True)
+    mark = UNREAD / name
+    if cmd == "ring":
+        try:
+            if time.time() - mark.stat().st_mtime < 5:
+                return 0  # rate limit: an agent may ring several times in a row
+        except FileNotFoundError:
+            pass
+        mark.touch()
+        push(name, "on")
+    else:
+        if not mark.exists():
+            return 0
+        mark.unlink(missing_ok=True)
+        push(name, "off")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, subprocess.SubprocessError):
+        sys.exit(0)  # never report failure to tmux or an agent hook

@@ -8,6 +8,9 @@ REPO_LOCAL_LIBEXEC="$REPO_DIR/.local/libexec"
 HOME_CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}"
 HOME_LOCAL_BIN="$HOME/.local/bin"
 HOME_LOCAL_LIBEXEC="$HOME/.local/libexec"
+REPO_UNITS="$REPO_DIR/systemd/user"
+HOME_UNITS="$HOME_CONFIG/systemd/user"
+FEATURES="$HOME_CONFIG/dotfiles/features"
 INPUT_GROUP_ADDED=${DOTFILES_INPUT_GROUP_ADDED:-0}
 BROWSER_DEFERRED=0
 
@@ -70,14 +73,85 @@ install_workstation_helpers() {
     done
 }
 
+# Optional services, remembered per machine in ~/.config/dotfiles/features.
+OPTIONAL_UNITS="wayvnc:wayvnc.service syncthing:syncthingy.service"
+
+feature_enabled() {
+    [ -f "$FEATURES" ] && grep -qx "$1" "$FEATURES"
+}
+
+install_units() {
+    command -v systemctl >/dev/null 2>&1 || return 0
+    mkdir -p "$HOME_UNITS"
+    local units=() pair
+    if [ -x /opt/vivaldi/vivaldi-bin ] || flatpak info com.vivaldi.Vivaldi >/dev/null 2>&1; then
+        units+=(vivaldi-devtools.service vivaldi-webdriver.service)
+    fi
+    for pair in $OPTIONAL_UNITS; do
+        feature_enabled "${pair%%:*}" && units+=("${pair#*:}")
+    done
+    local unit
+    for unit in "${units[@]}"; do
+        link_path "$REPO_UNITS/$unit" "$HOME_UNITS/$unit" "$unit"
+    done
+    systemctl --user daemon-reload || return 0
+    for unit in "${units[@]}"; do
+        systemctl --user enable "$unit" >/dev/null 2>&1 || echo "Could not enable $unit" >&2
+    done
+}
+
+# Agent skills: Claude Code reads ~/.claude/skills, Codex reads ~/.agents/skills.
+install_skills() {
+    local source name dir
+    for source in "$REPO_DIR"/skills/*/; do
+        [ -d "$source" ] || continue
+        source=${source%/}
+        name=$(basename "$source")
+        for dir in .claude .agents; do
+            [ "$dir" = .agents ] && [ ! -d "$HOME/.agents" ] && [ ! -d "$HOME/.codex" ] && continue
+            [ "$dir" = .claude ] && [ ! -d "$HOME/.claude" ] && continue
+            mkdir -p "$HOME/$dir/skills"
+            local target="$HOME/$dir/skills/$name"
+            # A backup left in a skills folder would load as a second copy of the skill.
+            if { [ -e "$target" ] || [ -L "$target" ]; } && [ "$(readlink "$target")" != "$source" ]; then
+                local keep="${XDG_STATE_HOME:-$HOME/.local/state}/dotfiles/replaced-skills/$dir"
+                mkdir -p "$keep"
+                mv "$target" "$keep/$name.$(date +%s%N)"
+                echo "Moved the existing $name skill ($dir) to $keep"
+            fi
+            link_path "$source" "$target" "$name skill ($dir)"
+        done
+    done
+}
+
+# tmux reads ~/.tmux.conf before ~/.config/tmux/tmux.conf, so move an old one aside.
+install_tmux_config() {
+    if [ -e "$HOME/.tmux.conf" ] || [ -L "$HOME/.tmux.conf" ]; then
+        backup_target "$HOME/.tmux.conf" "~/.tmux.conf"
+    fi
+    if command -v tmux >/dev/null 2>&1 && tmux list-sessions >/dev/null 2>&1; then
+        tmux source-file "$HOME_CONFIG/tmux/tmux.conf" || true
+    fi
+}
+
+while [ "${1:-}" = "--enable" ]; do
+    case "${2:-}" in
+        wayvnc|syncthing)
+            mkdir -p "$(dirname "$FEATURES")"
+            feature_enabled "$2" || echo "$2" >> "$FEATURES" ;;
+        *) printf 'Usage: %s [--enable wayvnc|syncthing]... [--tools-only]\n' "$0" >&2; exit 2 ;;
+    esac
+    shift 2
+done
+
 if [ "${1:-}" = "--tools-only" ]; then
     if [ "$#" -ne 1 ]; then
         printf 'Usage: %s --tools-only\n' "$0" >&2
         exit 2
     fi
-    mkdir -p "$HOME_LOCAL_BIN"
-    link_path "$REPO_LOCAL_BIN/sway-focus-tab" "$HOME_LOCAL_BIN/sway-focus-tab" "Sway tab navigation"
+    install_local_bins
     install_workstation_helpers
+    install_skills
     exit 0
 fi
 
@@ -98,8 +172,17 @@ for SOURCE in "$REPO_CONFIG"/*; do
     NAME="$(basename "$SOURCE")"
     TARGET="$HOME_CONFIG/$NAME"
 
+    # A machine can keep its own copy of a config: list its name in ~/.config/dotfiles/keep-local.
+    if [ -f "$HOME_CONFIG/dotfiles/keep-local" ] && grep -qx "$NAME" "$HOME_CONFIG/dotfiles/keep-local"; then
+        echo "$NAME config kept local (keep-local)"
+        continue
+    fi
     link_path "$SOURCE" "$TARGET" "$NAME config"
 done
+install_tmux_config
+install_units
+install_skills
+python3 "$REPO_DIR/scripts/install-agent-hooks.py" || echo "Could not wire the agent alert hooks" >&2
 
 if command -v swaymsg >/dev/null 2>&1 && [ -n "${SWAYSOCK:-}" ]; then
     swaymsg reload || echo "Could not reload Sway; reload it manually after setup" >&2

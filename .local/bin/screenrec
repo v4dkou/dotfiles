@@ -1,0 +1,933 @@
+#!/usr/bin/env bash
+# Sway/Wayland screen recorder. Temporary audio routing belongs to this process.
+set -uo pipefail
+umask 077
+
+SELF=$(readlink -f -- "${BASH_SOURCE[0]}")
+RUN=${SCREENREC_RUNTIME_DIR:-${XDG_RUNTIME_DIR:-/tmp/screenrec-$UID}/screenrec}
+STATE=${SCREENREC_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/screenrec}
+DEST=${SCREENREC_DIR:-$HOME/Videos/ScreenRecordings}
+# Calibrated against the user's voice and song samples at about -14 LUFS.
+# The USB microphone is on input 0. Center it after processing; equal-power
+# duplication preserves the loudness already matched against the song.
+MIC_NORMALIZER='highpass=f=80,agate=threshold=0.003:ratio=2:attack=5:release=150,volume=4,acompressor=threshold=0.125:ratio=4:attack=5:release=180:makeup=1.5,volume=3.3dB,alimiter=limit=0.90:level=false:attack=5:release=100:latency=true,pan=stereo|c0=0.70710678*c0|c1=0.70710678*c0'
+mkdir -p -- "$RUN" "$STATE" || exit 1
+
+# Desktop services may be unavailable; keep controls responsive in that case.
+pactl() { command timeout --kill-after=1 2 pactl "$@"; }
+
+default_audio() {
+    timeout --kill-after=1 2 pw-dump | jq -er --arg key "default.audio.$1" \
+        '.[] | select(.type=="PipeWire:Interface:Metadata" and .props["metadata.name"]=="default") |
+         .metadata[] | select(.key==$key) | .value.name'
+}
+
+help_text() {
+    cat <<'HELP'
+screenrec                     Open the terminal controls
+screenrec start               Start (or resume) in the background
+screenrec toggle              Start / pause / resume
+screenrec pause | resume      Pause / resume
+screenrec stop                Save the recording as MP4
+screenrec discard             Drop the latest segment and pause (recoverable)
+screenrec undo                Restore the most recently discarded segment
+screenrec cancel              Cancel startup or pause a recording safely
+screenrec preview             Pause if recording, then open a preview in VLC
+screenrec quit                Save and shut down the controller
+screenrec status              Show controller state
+screenrec outputs             List screens, numbered left to right
+screenrec output DP-1         Select screen (name or number; while idle)
+screenrec mic-source NAME     Select microphone; "default" follows system default
+screenrec pc-sink NAME        Select PC playback device; "default" follows default
+screenrec mic | audio         Enable/disable mic / PC audio (while idle)
+screenrec fps 15|30|60        Set frame rate (while idle)
+screenrec doctor              Check tools and show audio devices
+
+TUI: Space start/pause/resume, R start/resume, P pause/resume, S save,
+     X discard last segment (pauses), U undo discard,
+     Esc cancel startup; Q also works while a command is running,
+     V VLC preview (pauses), L saved clips, O folder, 1-9 select screen,
+     M mic on/off, A PC audio on/off, D audio devices, F frame rate,
+     Q save and quit. Ctrl+C also saves and quits.
+
+Default: screen DP-2, native resolution, 30 fps, visible cursor,
+         default PC output + microphone mixed into a stereo AAC track.
+Voice is matched to the song's loudness and overlaid at fixed levels.
+Pauses are removed by joining separate segments without re-encoding.
+SCREENREC_DIR overrides ~/Videos/ScreenRecordings (before controller starts).
+HELP
+}
+
+check_tools() {
+    local app missing=0
+    for app in wf-recorder ffmpeg ffprobe pactl pw-cat pw-loopback pw-dump pw-cli swaymsg jq flock setsid vlc; do
+        if ! command -v "$app" >/dev/null; then
+            printf 'Missing tool: %s\n' "$app" >&2; missing=1
+        fi
+    done
+    (( missing == 0 )) || return 1
+    swaymsg -t get_outputs -r >/dev/null 2>&1 || {
+        printf 'Run this inside your Sway desktop session.\n' >&2; return 1;
+    }
+}
+
+outputs_json() {
+    swaymsg -t get_outputs -r | jq '[.[] | select(.active)] | sort_by(.rect.x, .rect.y, .name)'
+}
+
+list_outputs() {
+    outputs_json | jq -r 'to_entries[] | "\(.key+1). \(.value.name)  \(.value.current_mode.width)x\(.value.current_mode.height)  \(.value.make) \(.value.model)"'
+}
+
+alive() {
+    # A held lock identifies our controller; no signalling arbitrary stored PIDs.
+    [[ -s $RUN/pid ]] && kill -0 "$(<"$RUN/pid")" 2>/dev/null \
+        && ! (flock -n 9) 9>"$RUN/worker.lock"
+}
+
+ensure_worker() {
+    alive && return 0
+    check_tools || return 1
+    (setsid "$SELF" __worker 8>&- </dev/null >>"$RUN/controller.log" 2>&1 &)
+    local n
+    for ((n=0; n<100; n++)); do
+        if alive && [[ -s $RUN/status.json ]]; then return 0; fi
+        sleep 0.05
+    done
+    printf 'Controller failed to start. See %s/controller.log\n' "$RUN" >&2
+    return 1
+}
+
+submit_request() {
+    local command=$1 argument=${2:-} ticket
+    [[ $argument != *$'\n'* ]] || return 1
+    ensure_worker || return 1
+    ticket=$(mktemp -d "$RUN/request.XXXXXXXX") || return 1
+    printf '%s\n%s\n' "$command" "$argument" >"$ticket/pending"
+    mv -- "$ticket/pending" "$ticket/ready"
+    printf '%s\n' "$ticket"
+}
+
+collect_reply() {
+    local ticket=$1 rc
+    IFS= read -r rc <"$ticket/done"
+    tail -n +2 -- "$ticket/done"
+    rm -f -- "$ticket/done" "$ticket/working" "$ticket/cancel"
+    rmdir -- "$ticket"
+    return "$rc"
+}
+
+cancel_operation() {
+    local ticket=${1:-}
+    [[ -z $ticket ]] || : >"$ticket/cancel"
+    if alive; then kill -USR1 "$(<"$RUN/pid")" 2>/dev/null || true; fi
+}
+
+request() {
+    local ticket n
+    ticket=$(submit_request "$1" "${2:-}") || return 1
+    for ((n=0; n<1800; n++)); do
+        if [[ -f $ticket/done ]]; then
+            collect_reply "$ticket"
+            return "$?"
+        fi
+        if ! alive && [[ ! -f $ticket/done ]]; then
+            printf 'Controller exited; inspect %s and %s.\n' "$RUN/controller.log" "$DEST" >&2
+            return 1
+        fi
+        sleep 0.1
+    done
+    printf 'Still processing. Check screenrec status; your recording segments are preserved.\n' >&2
+    return 1
+}
+
+open_vlc() {
+    local file=$1
+    [[ -s $file ]] || { printf 'No clip available yet.\n'; return 1; }
+    # Close controller lock descriptors in detached children.
+    (setsid vlc --no-one-instance --avcodec-hw=none --play-and-pause -- "$file" 8>&- 9>&- </dev/null >>"$RUN/vlc.log" 2>&1 &)
+    printf 'VLC: %s\n' "$file"
+}
+
+worker() {
+    exec 9>"$RUN/worker.lock"
+    flock -n 9 || exit 0
+    local phase=idle output mic=1 audio=1 fps=30 mic_source=default pc_sink=default
+    local session='' recorder='' mixer='' segment='' elapsed=0 started=0 count=0
+    local last='' message='Ready. Space starts recording.' sink_name='' audio_source=''
+    local active_mic='' active_pc='' quit=0 result=0 reply='' request_file command argument
+    local cancel_requested=0 current_request=''
+    local -a modules=() parts=() previews=() discarded=() audio_workers=() audio_pipes=()
+    local audio_progress=0 audio_progress_at=0 native_sink=''
+    local preference=$STATE/settings.json
+    output=$(outputs_json | jq -r 'if any(.[]; .name=="DP-2") then "DP-2" else .[0].name // "" end')
+    if [[ -f $preference ]]; then
+        output=$(jq -r --arg fallback "$output" '.output // $fallback' "$preference")
+        mic=$(jq -r '.mic // 1' "$preference")
+        audio=$(jq -r '.audio // 1' "$preference")
+        fps=$(jq -r '.fps // 30' "$preference")
+        mic_source=$(jq -r '.mic_source // "default"' "$preference")
+        pc_sink=$(jq -r '.pc_sink // "default"' "$preference")
+    fi
+    output=${SCREENREC_OUTPUT:-$output}
+    [[ $mic =~ ^[01]$ ]] || mic=1
+    [[ $audio =~ ^[01]$ ]] || audio=1
+    [[ $fps =~ ^(15|30|60)$ ]] || fps=30
+    [[ ! -f $STATE/last ]] || IFS= read -r last <"$STATE/last"
+
+    save_preferences() {
+        jq -n --arg output "$output" --arg mic_source "$mic_source" --arg pc_sink "$pc_sink" \
+            --argjson mic "$mic" --argjson audio "$audio" --argjson fps "$fps" \
+            '{output:$output,mic:$mic,audio:$audio,fps:$fps,mic_source:$mic_source,pc_sink:$pc_sink}' \
+            >"$preference.tmp" && mv -- "$preference.tmp" "$preference"
+    }
+
+    publish() {
+        jq -n --arg phase "$phase" --arg output "$output" --arg session "$session" \
+            --arg last "$last" --arg message "$message" --arg dest "$DEST" \
+            --arg mic_source "$mic_source" --arg pc_sink "$pc_sink" \
+            --argjson mic "$mic" --argjson audio "$audio" --argjson fps "$fps" \
+            --argjson elapsed "$elapsed" --argjson started "$started" \
+            --argjson segments "${#parts[@]}" --argjson undo_count "${#discarded[@]}" \
+            --argjson now "$(date +%s)" \
+            '{phase:$phase,output:$output,mic:$mic,audio:$audio,fps:$fps,elapsed:$elapsed,
+              started:$started,now:$now,session:$session,last:$last,message:$message,
+              dest:$dest,mic_source:$mic_source,pc_sink:$pc_sink,
+              segments:$segments,undo_count:$undo_count}' \
+            >"$RUN/status.tmp" && mv -- "$RUN/status.tmp" "$RUN/status.json"
+    }
+
+    remember_modules() {
+        if (( ${#modules[@]} )); then
+            printf '%s\n' "$sink_name" "${modules[@]}" >"$RUN/audio-modules.tmp"
+            mv -- "$RUN/audio-modules.tmp" "$RUN/audio-modules"
+        else rm -f -- "$RUN/audio-modules"; fi
+    }
+
+    cleanup_audio() {
+        local pid n live
+        local -a children=("${audio_workers[@]}")
+        [[ -z $mixer ]] || children+=("$mixer")
+        for pid in "${children[@]}"; do kill -TERM "$pid" 2>/dev/null || true; done
+        for ((n=0; n<20; n++)); do
+            live=0
+            for pid in "${children[@]}"; do if kill -0 "$pid" 2>/dev/null; then live=1; fi; done
+            (( live )) || break
+            sleep 0.05
+        done
+        for pid in "${children[@]}"; do
+            if kill -0 "$pid" 2>/dev/null; then kill -KILL "$pid" 2>/dev/null || true; fi
+            wait "$pid" 2>/dev/null || true
+        done
+        audio_workers=(); mixer=''
+        for pid in "${audio_pipes[@]}"; do [[ ! -p $pid ]] || rm -- "$pid"; done
+        audio_pipes=()
+        # Names and ownership survive a controller restart; never destroy an
+        # unrelated node whose numeric ID happens to have been reused.
+        if [[ -n $native_sink ]]; then
+            local graph node
+            if graph=$(timeout --kill-after=1 2 pw-dump); then
+                node=$(jq -r --arg name "$native_sink" --arg owner "$RUN" \
+                    '.[] | select(.type=="PipeWire:Interface:Node") |
+                     select(.info.props["node.name"]==$name and .info.props["screenrec.owner"]==$owner) | .id' <<<"$graph")
+                if [[ -z $node ]] || timeout --kill-after=1 2 pw-cli destroy "$native_sink" >>"$RUN/audio-cleanup.log" 2>&1; then
+                    native_sink=''; rm -f -- "$RUN/audio-node"
+                fi
+            fi
+        fi
+        local index listing id _kind arguments rest owned
+        local -a remaining=()
+        for ((index=${#modules[@]}-1; index>=0; index--)); do
+            if ! listing=$(pactl list short modules); then
+                remaining=("${modules[@]:0:index+1}" "${remaining[@]}")
+                break
+            fi
+                owned=0
+                while IFS=$'\t' read -r id _kind arguments rest; do
+                    [[ $id == "${modules[index]}" ]] || continue
+                    if [[ " $arguments " == *" sink=$sink_name "* || " $arguments " == *" sink_name=$sink_name "* ]]; then owned=1; fi
+                done <<<"$listing"
+                # IDs can be reused after a timeout; verify ownership before removal.
+            if (( owned )) && ! pactl unload-module "${modules[index]}"; then
+                remaining+=("${modules[index]}")
+            fi
+        done
+        modules=("${remaining[@]}"); audio_source=''
+        remember_modules
+    }
+
+    setup_audio() {
+        local attempt state ready pc_index graph sink_props pc_gain=1.0
+        local deadline=$((SECONDS+8))
+        if (( ${#modules[@]} )) || [[ -n $native_sink ]]; then cleanup_audio; fi
+        (( ${#modules[@]} == 0 )) && [[ -z $native_sink ]] || return 1
+        (( mic || audio )) || return 0
+        sink_name=screenrec_${UID}_$$
+        native_sink=$sink_name
+        printf '%s\n' "$native_sink" >"$RUN/audio-node"
+        sink_props=$(jq -cn --arg name "$sink_name" --arg owner "$RUN" \
+            '{"factory.name":"support.null-audio-sink","node.name":$name,"node.description":"ScreenRec-Mix",
+              "media.class":"Audio/Sink","object.linger":true,"audio.position":["FL","FR"],"audio.rate":48000,
+              "node.virtual":true,"device.class":"filter","state.restore-props":false,
+              "monitor.channel-volumes":true,"screenrec.owner":$owner}')
+        timeout --kill-after=1 2 pw-cli create-node adapter "$sink_props" >>"$RUN/audio-cleanup.log" 2>&1 || return 1
+        : >"$session/audio-native.log"
+        local mic_input=screenrec-mic-in-$$ mic_output=screenrec-mic-out-$$ pc_output=screenrec-pc-out-$$
+        local -a expected_nodes=()
+
+        # Separate native streams are mixed by PipeWire. A slow microphone
+        # processor is never a dependency of the music playback stream.
+        if (( audio )); then
+            local capture_props playback_props
+            capture_props=$(jq -cn --arg name "screenrec-pc-in-$$" '{"node.name":$name,"stream.capture.sink":true,"state.restore-props":false,"state.restore-target":false}')
+            playback_props=$(jq -cn --arg name "$pc_output" '{"node.name":$name,"state.restore-props":false,"state.restore-target":false}')
+            pw-loopback --capture="$active_pc" --playback="$sink_name" --latency=100 \
+                --channels=2 --channel-map='[ FL, FR ]' \
+                --capture-props="$capture_props" --playback-props="$playback_props" \
+                9>&- </dev/null >>"$session/audio-native.log" 2>&1 &
+            audio_workers+=("$!"); expected_nodes+=("$pc_output")
+        fi
+        if (( mic )); then
+            local input_pipe=$RUN/mic-input.f32 output_pipe=$RUN/mic-output.f32 props
+            mkfifo -- "$input_pipe" || return 1
+            audio_pipes+=("$input_pipe")
+            mkfifo -- "$output_pipe" || return 1
+            audio_pipes+=("$output_pipe")
+            props=$(jq -cn --arg name "$mic_input" '{"node.name":$name,"node.async":true,"state.restore-props":false,"state.restore-target":false}')
+            pw-cat --record --raw --format=f32 --rate=48000 --channels=2 --latency=100ms \
+                --target="$active_mic" --properties="$props" - \
+                9>&- >"$input_pipe" 2>>"$session/audio-native.log" &
+            audio_workers+=("$!")
+            props=$(jq -cn --arg name "$mic_output" '{"node.name":$name,"node.async":true,"state.restore-props":false,"state.restore-target":false}')
+            pw-cat --playback --raw --format=f32 --rate=48000 --channels=2 --volume=1 --latency=100ms \
+                --target="$sink_name" --properties="$props" - \
+                9>&- <"$output_pipe" >>"$session/audio-native.log" 2>&1 &
+            audio_workers+=("$!")
+            graph="asetpts=N/SR/TB,$MIC_NORMALIZER"
+            (( audio == 0 )) || graph+=',volume=0.45'
+            : >"$RUN/mic-progress"
+            printf '\nStarting native microphone processor\n' >>"$session/mixer.log"
+            ffmpeg -hide_banner -loglevel warning -nostdin -y -stats_period 1 -progress "$RUN/mic-progress" \
+                -thread_queue_size 512 -f f32le -ar 48000 -ac 2 -probesize 32 -analyzeduration 0 -i "$input_pipe" \
+                -af "$graph" -ar 48000 -ac 2 -c:a pcm_f32le -f f32le "$output_pipe" \
+                9>&- </dev/null >>"$session/mixer.log" 2>&1 &
+            mixer=$!
+            expected_nodes+=("$mic_input" "$mic_output")
+        fi
+        local expected_nodes_json
+        expected_nodes_json=$(printf '%s\n' "${expected_nodes[@]}" | jq -Rsc 'split("\n") | map(select(length>0))')
+        ready=false
+        for ((attempt=0; attempt<80; attempt++)); do
+            cancelled && return 1
+            (( SECONDS < deadline )) || return 1
+            if [[ -n $mixer ]]; then kill -0 "$mixer" 2>/dev/null || return 1; fi
+            state=$(timeout --kill-after=1 2 pw-dump) || return 1
+            jq --argjson names "$expected_nodes_json" \
+                '[.[] | select(.type=="PipeWire:Interface:Node") | select(.info.props["node.name"] as $n | $names | index($n)) | {id,name:.info.props["node.name"],state:.info.state,error:.info.error,target:.info.props["target.object"]}]' \
+                <<<"$state" >"$RUN/native-startup.json"
+            ready=$(jq -r --argjson names "$expected_nodes_json" \
+                '[.[] | select(.type=="PipeWire:Interface:Node") | select(.info.props["node.name"] as $n | $names | index($n)) | select(.info.state=="running")] | length == ($names|length)' <<<"$state")
+            [[ $ready != true ]] || break
+            sleep 0.05
+        done
+        [[ $ready == true ]] || return 1
+        if (( audio )); then
+            pc_index=$(jq -r --arg name "$pc_output" '.[] | select(.type=="PipeWire:Interface:Node" and .info.props["node.name"]==$name) | .id' <<<"$state") || return 1
+            [[ -n $pc_index ]] || return 1
+            (( mic == 0 )) || pc_gain=0.45
+            timeout --kill-after=1 2 pw-cli set-param "$pc_index" Props \
+                "{ volume=1.0 mute=false channelVolumes=[$pc_gain $pc_gain] }" >>"$session/audio-native.log" 2>&1 || return 1
+        fi
+        audio_source=$sink_name
+    }
+
+    fail() { message=$1; reply=$1; result=1; }
+
+    cancelled() { (( cancel_requested )) || [[ -n $current_request && -f $current_request/cancel ]]; }
+
+    start_segment() {
+        local available previous_phase=$phase
+        if cancelled; then fail 'Startup cancelled.'; return 1; fi
+        available=$(df -Pk -- "$DEST" | awk 'END {print $4}')
+        if (( available < 512000 )); then fail 'Less than 500 MB free. Free space before recording.'; return 1; fi
+        if ! outputs_json | jq -e --arg output "$output" 'any(.[]; .name==$output)' >/dev/null; then
+            fail "Screen $output is unavailable. Select a screen while idle."; return 1
+        fi
+        phase=starting; message='Starting audio and screen capture... Esc cancels.'; publish
+        if ! setup_audio || cancelled; then
+            message='Stopping audio initialization...'; publish
+            cleanup_audio; phase=$previous_phase
+            if cancelled; then fail 'Startup cancelled.'
+            else fail 'Audio service did not respond or initialize. Check screenrec doctor; no screen capture started.'; fi
+            return 1
+        fi
+        (( count+=1 ))
+        printf -v segment '%s/part-%05d.mkv' "$session" "$count"
+        local -a options=(-o "$output" -f "$segment" -c libx264 -p preset=ultrafast -p crf=23
+            -x yuv420p -r "$fps" -D)
+        [[ -z $audio_source ]] || options+=("--audio=$audio_source.monitor" --audio-backend=pulse -C aac -R 48000)
+        : >"$session/capture.log"
+        PULSE_PROP="${PULSE_PROP:+$PULSE_PROP }state.restore-props=false state.restore-target=false" \
+        wf-recorder "${options[@]}" 9>&- </dev/null >"$session/capture.log" 2>&1 &
+        recorder=$!
+        # Matroska may buffer file writes for several seconds. The encoder's
+        # output announcement confirms initialization without relying on size.
+        local n ready=0
+        for ((n=0; n<60; n++)); do
+            cancelled && break
+            if ! kill -0 "$recorder" 2>/dev/null; then break; fi
+            if grep -q '^Output #0' "$session/capture.log"; then
+                ready=1; sleep 0.15; break
+            fi
+            sleep 0.05
+        done
+        if ! kill -0 "$recorder" 2>/dev/null || (( ! ready )); then
+            kill -TERM "$recorder" 2>/dev/null || true
+            for ((n=0; n<20; n++)); do
+                kill -0 "$recorder" 2>/dev/null || break
+                sleep 0.05
+            done
+            kill -KILL "$recorder" 2>/dev/null || true
+            wait "$recorder" 2>/dev/null || true
+            recorder=''; cleanup_audio
+            phase=$previous_phase
+            if cancelled; then fail 'Startup cancelled.'
+            else fail "Capture failed. Details: $session/capture.log"; fi
+            return 1
+        fi
+        parts+=("$segment")
+        discarded=()
+        started=$(date +%s); phase=recording
+        audio_progress=0; audio_progress_at=$SECONDS
+        message="Recording $output. Space pauses; S saves; V previews."
+        if (( mic )); then message+=" Mic loudness matched; voice centered in both speakers."; fi
+        if (( mic && audio )); then message+=" Voice and music overlaid at fixed levels."; fi
+        reply=$message
+        publish
+    }
+
+    close_segment() {
+        [[ -n $recorder ]] || return 0
+        local n
+        kill -TERM "$recorder" 2>/dev/null || true
+        for ((n=0; n<200; n++)); do
+            kill -0 "$recorder" 2>/dev/null || break
+            sleep 0.1
+        done
+        if kill -0 "$recorder" 2>/dev/null; then
+            kill -KILL "$recorder" 2>/dev/null || true
+            message="Encoder stalled; raw segments preserved in $session"
+        fi
+        wait "$recorder" 2>/dev/null || true
+        recorder=''; elapsed=$((elapsed + $(date +%s) - started)); started=0
+        cleanup_audio
+    }
+
+    pause_recording() {
+        if [[ $phase == recording ]]; then
+            close_segment; phase=paused
+            message='Paused. Space resumes; S saves; V previews.'
+        fi
+        reply=$message
+    }
+
+    retained_seconds() {
+        local file duration total=0
+        for file in "${parts[@]}"; do
+            duration=$(ffprobe -v error -show_entries format=duration -of default=nw=1:nk=1 "$file") || return 1
+            [[ $duration =~ ^[0-9]+([.][0-9]+)?$ ]] || return 1
+            total=$(awk -v total="$total" -v duration="$duration" 'BEGIN {printf "%.6f", total+duration}')
+        done
+        awk -v total="$total" 'BEGIN {printf "%d", total}'
+    }
+
+    discard_segment() {
+        if [[ -z $session || ${#parts[@]} == 0 ]]; then fail 'No segment to discard in the current take.'; return 1; fi
+        pause_recording
+        local index=$((${#parts[@]}-1)) file archive target
+        file=${parts[index]}
+        archive=$DEST/.discarded/${session##*/}
+        target=$archive/${file##*/}
+        [[ -f $file && ! -e $target ]] || { fail 'Cannot move this segment safely; all footage has been kept.'; return 1; }
+        mkdir -p -- "$archive" || { fail 'Cannot create the recovery folder.'; return 1; }
+        mv -n -- "$file" "$target" || { fail 'Could not discard the segment.'; return 1; }
+        [[ ! -e $file ]] || { fail 'Recovery destination already exists; segment kept.'; return 1; }
+        unset 'parts[index]'
+        discarded+=("$target")
+        elapsed=$(retained_seconds) || { elapsed=0; message='Segment discarded; could not read the remaining duration.'; }
+        started=0; phase=paused
+        message="Last segment discarded. ${#parts[@]} kept. U undoes; Space records a new segment."
+        reply=$message
+    }
+
+    undo_discard() {
+        if [[ $phase == recording ]]; then fail 'Pause before undoing a discard.'; return 1; fi
+        if [[ -z $session || ${#discarded[@]} == 0 ]]; then fail 'No discard to undo in the current take.'; return 1; fi
+        local index=$((${#discarded[@]}-1)) file target
+        file=${discarded[index]}
+        target=$session/${file##*/}
+        [[ -f $file && ! -e $target ]] || { fail 'Cannot restore this segment safely; recovery files have been kept.'; return 1; }
+        mv -n -- "$file" "$target" || { fail 'Could not restore the segment.'; return 1; }
+        [[ ! -e $file ]] || { fail 'Segment destination already exists; recovery file kept.'; return 1; }
+        unset 'discarded[index]'
+        parts+=("$target")
+        elapsed=$(retained_seconds) || elapsed=0
+        phase=paused
+        message="Segment restored. ${#parts[@]} kept. Space resumes recording."
+        reply=$message
+    }
+
+    join_parts() {
+        local target=$1 file name valid=0 expected=video
+        (( mic || audio )) && expected=audio
+        : >"$session/concat.txt"
+        for file in "${parts[@]}"; do
+            # Relative generated names keep concat quoting independent of parent paths.
+            if ffprobe -v error -show_entries stream=codec_type -of csv=p=0 "$file" 2>/dev/null \
+                | rg_stream "$expected"; then
+                name=${file##*/}
+                printf "file '%s'\n" "$name" >>"$session/concat.txt"
+                (( valid+=1 ))
+            else
+                fail "Unreadable segment: $file. All raw files have been kept."; return 1
+            fi
+        done
+        if (( valid == 0 )); then fail "No usable segments yet. See $session/capture.log"; return 1; fi
+        ffmpeg -hide_banner -loglevel warning -nostdin -n -f concat -safe 1 \
+            -i "$session/concat.txt" -map 0:v:0 -map '0:a:0?' -c copy \
+            -avoid_negative_ts make_zero -movflags +faststart "$target" \
+            >>"$session/join.log" 2>&1 || {
+                fail "Could not save MP4. Raw segments kept in $session"; return 1;
+            }
+        [[ -s $target ]]
+    }
+
+    rg_stream() {
+        # Whole-line match without requiring ripgrep as an installed dependency.
+        local line
+        while IFS= read -r line; do [[ $line != "$1" ]] || return 0; done
+        return 1
+    }
+
+    save_recording() {
+        if [[ -z $session ]]; then reply='No recording in progress.'; return 0; fi
+        close_segment; phase=saving; message='Saving MP4...'; publish
+        if (( ${#parts[@]} == 0 )); then
+            local archive=$DEST/.discarded/${session##*/}
+            mkdir -p -- "$archive" || { fail 'Cannot preserve discarded-session files.'; phase=error; return 1; }
+            local archived_session
+            archived_session=$(mktemp -d "$archive/session-files-XXXXXXXX") || { fail 'Cannot create recovery location.'; phase=error; return 1; }
+            mv -- "$session" "$archived_session/" || { fail 'Cannot preserve discarded-session files.'; phase=error; return 1; }
+            session=''; parts=(); previews=(); discarded=(); count=0; elapsed=0; phase=idle
+            message="No segments to save. Discarded footage is recoverable in $archive"
+            reply=$message
+            return 0
+        fi
+        local stem=${session##*/}
+        local target=$DEST/screen_${stem#.screenrec-}.mp4
+        local partial
+        partial=$session/save-$(date +%s%N).mp4
+        if ! join_parts "$partial"; then phase=error; return 1; fi
+        if [[ -e $target ]]; then fail "Destination already exists: $target. Raw files kept."; phase=error; return 1; fi
+        ln -- "$partial" "$target" || { fail 'Could not save the MP4 to its destination.'; phase=error; return 1; }
+        rm -- "$partial"
+        last=$target
+        printf '%s\n' "$last" >"$STATE/last.tmp"
+        mv -- "$STATE/last.tmp" "$STATE/last"
+        local diagnostics=$STATE/logs/${session##*/}
+        if mkdir -p -- "$diagnostics"; then
+            local log
+            for log in capture.log mixer.log audio-native.log; do
+                [[ ! -f $session/$log ]] || cp -- "$session/$log" "$diagnostics/$log"
+            done
+            [[ ! -f $RUN/mic-progress ]] || cp -- "$RUN/mic-progress" "$diagnostics/mic-progress"
+        fi
+        # Only remove this session's exact, successfully joined files. Failed sessions stay intact.
+        rm -- "${parts[@]}" "${previews[@]}" "$session/concat.txt" "$session/capture.log" "$session/join.log"
+        [[ ! -f $session/mixer.log ]] || rm -- "$session/mixer.log"
+        [[ ! -f $session/audio-native.log ]] || rm -- "$session/audio-native.log"
+        rmdir -- "$session" 2>/dev/null || true
+        session=''; parts=(); previews=(); discarded=(); count=0; phase=idle
+        message="Saved: $last"; reply=$message
+    }
+
+    begin_recording() {
+        if [[ $phase == recording ]]; then reply='Already recording.'; return 0; fi
+        if [[ $phase == paused ]]; then start_segment; return; fi
+        if [[ -n $session ]]; then fail 'Recover the current recording with stop before starting another.'; return 1; fi
+        mkdir -p -- "$DEST" || { fail "Cannot create $DEST"; return 1; }
+        active_mic=$mic_source; active_pc=$pc_sink
+        if (( mic )) && [[ $active_mic == default ]]; then
+            active_mic=$(default_audio source) || { fail 'Desktop audio server is not responding.'; return 1; }
+        fi
+        if (( audio )) && [[ $active_pc == default ]]; then
+            active_pc=$(default_audio sink) || { fail 'Desktop audio server is not responding.'; return 1; }
+        fi
+        if (( mic )) && [[ -z $active_mic || $active_mic == *.monitor ]]; then
+            fail 'Choose a real microphone with D or screenrec mic-source NAME.'; return 1
+        fi
+        if (( mic || audio )); then
+            local graph
+            graph=$(timeout --kill-after=1 2 pw-dump) || { fail 'Desktop audio server is not responding.'; return 1; }
+            if (( mic )) && ! jq -e --arg name "$active_mic" 'any(.[]; .type=="PipeWire:Interface:Node" and .info.props["node.name"]==$name and .info.props["media.class"]=="Audio/Source")' <<<"$graph" >/dev/null; then
+                fail 'Cannot access the microphone. Choose an available device with D.'; return 1
+            fi
+            if (( audio )) && ! jq -e --arg name "$active_pc" 'any(.[]; .type=="PipeWire:Interface:Node" and .info.props["node.name"]==$name and .info.props["media.class"]=="Audio/Sink")' <<<"$graph" >/dev/null; then
+                fail 'Cannot access PC audio. Choose an available output with D.'; return 1
+            fi
+        fi
+        session=$(mktemp -d "$DEST/.screenrec-$(date +%Y-%m-%d_%H-%M-%S)-XXXXXX") || { fail 'Cannot create a recording directory.'; return 1; }
+        parts=(); discarded=(); count=0; elapsed=0
+        if ! start_segment; then
+            # A failed first start has no completed footage to recover. Keep its
+            # diagnostics on disk, but allow the user to fix settings and retry.
+            if (( ${#parts[@]} == 0 )); then session=''; phase=idle; fi
+            return 1
+        fi
+    }
+
+    handle() {
+        local command=$1 argument=${2:-} selected
+        result=0; reply=''
+        case $command in
+            start|resume) begin_recording ;;
+            toggle) if [[ $phase == recording ]]; then pause_recording; else begin_recording; fi ;;
+            pause) pause_recording ;;
+            discard) discard_segment ;;
+            undo) undo_discard ;;
+            stop) save_recording ;;
+            preview)
+                if [[ -n $session ]]; then
+                    pause_recording; publish
+                    local preview
+                    preview=$session/preview-$(date +%s%N).mp4
+                    if join_parts "$preview"; then
+                        previews+=("$preview")
+                        open_vlc "$preview"; reply='Paused. Preview opened in VLC; Space resumes.'; message=$reply
+                    fi
+                elif [[ -n $last ]]; then
+                    if ! open_vlc "$last"; then fail 'Last recording is unavailable.'; else reply="VLC: $last"; fi
+                else fail 'Record something first.'; fi ;;
+            preview-file)
+                pause_recording
+                if reply=$(open_vlc "$argument"); then message=$reply; else fail 'Selected recording is unavailable.'; fi ;;
+            output|mic|audio|fps|mic-source|pc-sink)
+                if [[ -n $session ]]; then fail 'Save the current recording before changing capture settings.'; return; fi
+                case $command in
+                    output)
+                        selected=$argument
+                        if [[ $argument =~ ^[1-9][0-9]*$ ]]; then
+                            selected=$(outputs_json | jq -r --argjson n "$argument" '.[$n-1].name // ""')
+                        fi
+                        if ! outputs_json | jq -e --arg name "$selected" 'any(.[]; .name==$name)' >/dev/null; then fail 'Unknown screen.'; return; fi
+                        output=$selected ;;
+                    mic) mic=$((1-mic)) ;;
+                    audio) audio=$((1-audio)) ;;
+                    fps) if [[ $argument =~ ^(15|30|60)$ ]]; then fps=$argument; else fail 'Choose 15, 30, or 60 fps.'; return; fi ;;
+                    mic-source) mic_source=$argument ;;
+                    pc-sink) pc_sink=$argument ;;
+                esac
+                save_preferences
+                message='Settings saved.'; reply=$message ;;
+            quit) if save_recording; then quit=1; else result=1; fi ;;
+            *) fail "Unknown command: $command" ;;
+        esac
+        publish
+    }
+
+    shutdown_worker() {
+        trap - EXIT INT TERM HUP USR1
+        if [[ -n $recorder ]]; then close_segment; fi
+        if [[ -n $session ]]; then save_recording || true; fi
+        cleanup_audio
+        phase=offline; publish
+        rm -f -- "$RUN/pid"
+    }
+    trap shutdown_worker EXIT
+    trap 'exit 0' INT TERM HUP
+    trap 'cancel_requested=1' USR1
+    # A paused take can be handed to a freshly loaded controller without
+    # flattening its segments into a saved movie.
+    if [[ -f $RUN/restore.json ]]; then
+        local restore=$RUN/restore.json restored_session candidate
+        local -a restored_parts=()
+        restored_session=$(jq -er '.session' "$restore") || exit 1
+        [[ $restored_session == "$DEST"/.screenrec-* && -d $restored_session ]] || exit 1
+        mapfile -t restored_parts < <(jq -er '.parts[]' "$restore")
+        for candidate in "${restored_parts[@]}"; do
+            [[ ${candidate%/*} == "$restored_session" && ${candidate##*/} =~ ^part-[0-9]+[.]mkv$ && -f $candidate ]] || exit 1
+        done
+        jq -e '(.mic==0 or .mic==1) and (.audio==0 or .audio==1) and
+               (.fps==15 or .fps==30 or .fps==60) and
+               (.count|type=="number") and (.count>=0)' "$restore" >/dev/null || exit 1
+        session=$restored_session; parts=("${restored_parts[@]}")
+        output=$(jq -r '.output' "$restore")
+        mic=$(jq -r '.mic' "$restore"); audio=$(jq -r '.audio' "$restore"); fps=$(jq -r '.fps' "$restore")
+        count=$(jq -r '.count' "$restore")
+        active_mic=$(jq -r '.active_mic // .mic_source' "$restore")
+        active_pc=$(jq -r '.active_pc // .pc_sink' "$restore")
+        [[ $active_mic != default ]] || active_mic=$(default_audio source)
+        [[ $active_pc != default ]] || active_pc=$(default_audio sink)
+        phase=paused; elapsed=$(retained_seconds) || elapsed=0
+        message="Paused take restored: ${#parts[@]} segments. X discards the last; U undoes."
+        mv -- "$restore" "$RUN/restore-applied-$(date +%s%N).json"
+    fi
+    if [[ -f $RUN/audio-modules ]]; then
+        { IFS= read -r sink_name; mapfile -t modules; } <"$RUN/audio-modules"
+        cleanup_audio
+    fi
+    if [[ -f $RUN/audio-node ]]; then
+        IFS= read -r native_sink <"$RUN/audio-node"
+        cleanup_audio
+    fi
+    # Reject stale requests from a previous controller instead of replaying actions.
+    for request_file in "$RUN"/request.*/ready; do
+        [[ -f $request_file ]] || continue
+        mv -- "$request_file" "${request_file%/*}/working"
+        printf '1\nPrevious controller exited; retry this command.\n' >"${request_file%/*}/done"
+    done
+    publish
+    printf '%s\n' "$$" >"$RUN/pid"
+    local ticks=0
+    while (( ! quit )); do
+        for request_file in "$RUN"/request.*/ready; do
+            [[ -f $request_file ]] || continue
+            mv -- "$request_file" "${request_file%/*}/working" || continue
+            { IFS= read -r command; IFS= read -r argument; } <"${request_file%/*}/working"
+            current_request=${request_file%/*}
+            handle "$command" "$argument"
+            printf '%s\n%s\n' "$result" "$reply" >"${request_file%/*}/response"
+            mv -- "${request_file%/*}/response" "${request_file%/*}/done"
+            current_request=''
+            (( ! quit )) || break
+        done
+        if (( cancel_requested )) && [[ $phase == recording ]]; then
+            pause_recording; message='Recording paused.'; publish
+        fi
+        cancel_requested=0
+        if [[ $phase == recording && -n $recorder ]] && ! kill -0 "$recorder" 2>/dev/null; then
+            close_segment; phase=error
+            message="Capture ended unexpectedly. Press S to recover; logs: $session"; publish
+        fi
+        if [[ $phase == recording && -n $mixer ]] && ! kill -0 "$mixer" 2>/dev/null; then
+            close_segment; phase=error
+            message="Audio mixer stopped. Press S to save; logs: $session/mixer.log"; publish
+        fi
+        if [[ $phase == recording ]]; then
+            local audio_pid
+            for audio_pid in "${audio_workers[@]}"; do
+                if ! kill -0 "$audio_pid" 2>/dev/null; then
+                    close_segment; phase=error
+                    message="Audio stream stopped. Press S to save; logs: $session/audio-native.log"; publish
+                    break
+                fi
+            done
+        fi
+        (( ticks+=1 ))
+        if [[ $phase == recording && -n $mixer ]] && (( ticks % 5 == 0 )); then
+            local current_progress
+            current_progress=$(awk -F= '$1=="out_time_us" {v=$2} END {print v+0}' "$RUN/mic-progress")
+            if (( current_progress > audio_progress )); then
+                audio_progress=$current_progress; audio_progress_at=$SECONDS
+            elif (( SECONDS-audio_progress_at >= 5 )); then
+                message='Microphone capture stopped advancing; pausing safely.'; publish
+                pause_recording
+                message='Audio capture stalled; recording paused. S saves, Space retries, X discards the last segment.'; publish
+            fi
+        fi
+        if [[ $phase != recording ]] && (( ticks % 25 == 0 )) && { (( ${#modules[@]} )) || [[ -n $native_sink ]]; }; then cleanup_audio; fi
+        if [[ $phase == recording ]] && (( ticks % 25 == 0 )); then
+            if (( $(df -Pk -- "$DEST" | awk 'END {print $4}') < 307200 )); then
+                save_recording; message="Stopped for low disk space. $reply"; publish
+            fi
+        fi
+        (( quit )) || sleep 0.2
+    done
+    shutdown_worker
+}
+
+draw() {
+    local snapshot phase selected mic audio fps elapsed started now dest last status_message mic_source pc_sink
+    snapshot=$(cat "$RUN/status.json") || return
+    IFS=$'\t' read -r phase selected mic audio fps elapsed started dest mic_source pc_sink < <(
+        jq -r '[.phase,.output,.mic,.audio,.fps,.elapsed,.started,.dest,.mic_source,.pc_sink] | @tsv' <<<"$snapshot")
+    status_message=$(jq -r '.message' <<<"$snapshot")
+    last=$(jq -r '.last' <<<"$snapshot")
+    now=$(date +%s)
+    [[ $phase != recording ]] || elapsed=$((elapsed + now - started))
+    printf '\033[H\033[2J\033[1;36m  SCREENREC\033[0m   %s\n\n' "${phase^^}"
+    printf '  Screen: %s   |   %s fps   |   cursor visible\n' "$selected" "$fps"
+    printf '  PC audio: %-3s   Microphone: %-3s\n' "$([[ $audio == 1 ]] && echo ON || echo OFF)" "$([[ $mic == 1 ]] && echo ON || echo OFF)"
+    if [[ $mic == 1 ]]; then
+        printf '  Mic loudness matched'
+        [[ $audio != 1 ]] || printf '   |   Voice + music at fixed levels'
+        printf '\n'
+    fi
+    printf '  Devices: PC=%s  mic=%s\n' "$pc_sink" "$mic_source"
+    printf '  Recorded: %02d:%02d:%02d\n' "$((elapsed/3600))" "$((elapsed/60%60))" "$((elapsed%60))"
+    printf '  Segments kept: %s\n' "$(jq -r '.segments // 0' <<<"$snapshot")"
+    printf '  Save to: %s\n' "$dest"
+    printf '  Free disk: %s\n\n' "$(df -h -- "$dest" 2>/dev/null | awk 'END {print $4}')"
+    local line name number=0
+    while IFS= read -r line; do
+        (( number+=1 )); name=${line#*. }; name=${name%% *}
+        if [[ $name == "$selected" ]]; then printf '  \033[1;32m%s  < selected\033[0m\n' "$line"; else printf '  %s\n' "$line"; fi
+    done < <(list_outputs)
+    printf '\n  [Space] start / pause / resume   [R] record   [P] pause / resume\n'
+    printf '  [S] stop + save    [V] VLC preview    [L] saved clips    [O] folder\n'
+    printf '  [X] discard last segment (pauses)    [U] undo discard\n'
+    printf '  [1-9] screen   [M] mic   [A] PC audio   [D] devices   [F] fps\n'
+    printf '  [Q] save + quit    Ctrl+C saves too\n\n'
+    printf '  [Esc] cancel startup; controls stay active while working\n\n'
+    printf '  %s\n' "$status_message"
+    [[ -z $last ]] || printf '\n  Last clip: %s\n' "${last##*/}"
+    [[ -z ${ui_message:-} ]] || printf '\n  %s\n' "$ui_message"
+}
+
+choose_clip() {
+    local directory choice index
+    local -a clips=()
+    directory=$(jq -r '.dest' "$RUN/status.json")
+    mapfile -d '' -t clips < <(find "$directory" -maxdepth 1 -type f -name 'screen_*.mp4' -print0 2>/dev/null | sort -zr)
+    printf '\033[H\033[2J  Saved clips (newest first)\n\n'
+    if (( ${#clips[@]} == 0 )); then ui_message='No saved clips yet.'; return; fi
+    for ((index=0; index<${#clips[@]} && index<20; index++)); do
+        printf '  %2d. %s\n' "$((index+1))" "${clips[index]##*/}"
+    done
+    printf '\n  Number to open in VLC (Enter cancels): '
+    IFS= read -r choice || return
+    if [[ $choice =~ ^[1-9][0-9]?$ ]] && (( choice <= ${#clips[@]} && choice <= 20 )); then
+        queue_ui_request preview-file "${clips[choice-1]}"
+    fi
+}
+
+choose_devices() {
+    local choice index
+    local -a names=() labels=()
+    if [[ $(jq -r '.session' "$RUN/status.json") != '' ]]; then ui_message='Save the current recording before selecting devices.'; return; fi
+    printf '\033[H\033[2J  Audio devices\n\n  Microphones:\n  0. System default\n'
+    mapfile -t names < <(pactl -f json list sources | jq -r '.[] | select(.name | endswith(".monitor") | not) | .name')
+    mapfile -t labels < <(pactl -f json list sources | jq -r '.[] | select(.name | endswith(".monitor") | not) | .description')
+    for ((index=0; index<${#names[@]}; index++)); do printf '  %d. %s\n' "$((index+1))" "${labels[index]}"; done
+    printf '\n  Microphone number (Enter keeps current): '
+    IFS= read -r choice || return
+    if [[ $choice == 0 ]]; then request mic-source default >/dev/null
+    elif [[ $choice =~ ^[1-9][0-9]?$ ]] && (( choice <= ${#names[@]} )); then request mic-source "${names[choice-1]}" >/dev/null; fi
+    printf '\n  PC playback outputs:\n  0. System default\n'
+    mapfile -t names < <(pactl -f json list sinks | jq -r '.[].name')
+    mapfile -t labels < <(pactl -f json list sinks | jq -r '.[].description')
+    for ((index=0; index<${#names[@]}; index++)); do printf '  %d. %s\n' "$((index+1))" "${labels[index]}"; done
+    printf '\n  Output number (Enter keeps current): '
+    IFS= read -r choice || return
+    if [[ $choice == 0 ]]; then request pc-sink default >/dev/null
+    elif [[ $choice =~ ^[1-9][0-9]?$ ]] && (( choice <= ${#names[@]} )); then request pc-sink "${names[choice-1]}" >/dev/null; fi
+    ui_message='Audio selection saved.'
+}
+
+tui() {
+    [[ -t 0 && -t 1 ]] || { printf 'Open in a terminal, or use screenrec --help for CLI commands.\n' >&2; return 1; }
+    exec 8>"$RUN/ui.lock"
+    flock -n 8 || { printf 'Screenrec controls are already open in another terminal.\n'; return 1; }
+    ensure_worker || return 1
+    mkdir -p -- "$DEST"
+    local key='' action='' ui_message='' exiting=0 old_stty
+    local pending_ticket='' pending_action='' exit_after_pending=0
+    queue_ui_request() {
+        if [[ -n $pending_ticket ]]; then ui_message='Another operation is still running.'; return 1; fi
+        if ! pending_ticket=$(submit_request "$1" "${2:-}"); then
+            pending_ticket=''; ui_message='Could not submit the command.'; return 1
+        fi
+        pending_action=$1
+        ui_message="Processing $1..."
+    }
+    cancel_ui_request() {
+        case $pending_action in
+            start|resume|toggle)
+                cancel_operation "$pending_ticket"
+                ui_message='Cancelling startup...'
+                ;;
+            *) ui_message='Finishing the current operation safely; Q quits afterward.' ;;
+        esac
+    }
+    old_stty=$(stty -g)
+    restore_terminal() { stty "$old_stty" 2>/dev/null || true; printf '\033[?25h\033[?1049l'; }
+    trap restore_terminal EXIT
+    trap 'exit_after_pending=1' INT TERM HUP
+    printf '\033[?1049h\033[?25l'
+    while (( ! exiting )); do
+        if [[ -n $pending_ticket && -f $pending_ticket/done ]]; then
+            if ui_message=$(collect_reply "$pending_ticket"); then
+                if [[ $pending_action == quit ]]; then exiting=1; fi
+            elif [[ $pending_action == quit ]]; then exit_after_pending=0; fi
+            pending_ticket=''; pending_action=''
+        fi
+        (( ! exiting )) || break
+        if ! alive; then ui_message='Controller stopped.'; break; fi
+        if (( exit_after_pending )); then
+            if [[ -z $pending_ticket ]]; then queue_ui_request quit
+            elif [[ ! -f $pending_ticket/cancel ]]; then cancel_ui_request; fi
+        fi
+        draw
+        if [[ -n $pending_ticket ]]; then
+            printf '\n  %s in progress. Esc cancels startup; Q quits afterward.\n' "$pending_action"
+        fi
+        key=''; action=''
+        IFS= read -rsn1 -t 1 key || continue
+        if [[ -n $pending_ticket ]]; then
+            case $key in
+                q|Q) exit_after_pending=1; cancel_ui_request ;;
+                $'\e') cancel_ui_request ;;
+                *) ui_message='Operation still running. Esc cancels startup; Q quits afterward.' ;;
+            esac
+            continue
+        fi
+        case $key in
+            ' ') action=toggle ;;
+            r|R) action=start ;;
+            p|P)
+                if [[ $(jq -r '.phase' "$RUN/status.json") == recording ]]; then action=pause; else action=resume; fi ;;
+            s|S) action=stop ;;
+            x|X) action=discard ;;
+            u|U) action=undo ;;
+            v|V) action=preview ;;
+            m|M) action=mic ;;
+            a|A) action=audio ;;
+            [1-9]) queue_ui_request output "$key" ;;
+            f|F)
+                case $(jq -r '.fps' "$RUN/status.json") in 15) key=30;; 30) key=60;; *) key=15;; esac
+                queue_ui_request fps "$key" ;;
+            d|D) choose_devices ;;
+            l|L) choose_clip ;;
+            o|O) (setsid xdg-open "$(jq -r '.dest' "$RUN/status.json")" 8>&- 9>&- </dev/null >/dev/null 2>&1 &) ;;
+            q|Q) exit_after_pending=1 ;;
+        esac
+        if [[ -n $action ]]; then
+            queue_ui_request "$action"
+        fi
+    done
+    restore_terminal
+    trap - EXIT INT TERM HUP
+}
+
+case ${1:-tui} in
+    __worker) worker ;;
+    --help|-h|help) help_text ;;
+    tui) tui ;;
+    outputs) list_outputs ;;
+    status)
+        if alive; then jq . "$RUN/status.json"; else printf 'Screenrec is stopped. Run screenrec to open the controls.\n'; fi ;;
+    cancel) cancel_operation ;;
+    doctor)
+        check_tools || exit 1
+        list_outputs
+        pactl info >/dev/null || { printf 'Desktop audio server is not responding.\n' >&2; exit 1; }
+        printf '\nDefault microphone: '; pactl get-default-source
+        printf 'Default playback: '; pactl get-default-sink
+        printf '\nSources:\n'; pactl list short sources
+        printf '\nSinks:\n'; pactl list short sinks
+        printf '\nRecordings: %s\n' "$DEST"
+        printf 'Diagnostics: %s/controller.log\n' "$RUN" ;;
+    start|pause|resume|toggle|stop|discard|undo|preview|preview-file|quit|output|mic|audio|fps|mic-source|pc-sink)
+        request "$1" "${2:-}" ;;
+    *) help_text >&2; exit 1 ;;
+esac

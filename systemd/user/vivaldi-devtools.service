@@ -1,0 +1,15 @@
+[Unit]
+Description=Supervise Vivaldi with loopback DevTools
+After=sway-session.target
+PartOf=sway-session.target
+StartLimitIntervalSec=300
+StartLimitBurst=3
+
+[Service]
+ExecStart=/usr/bin/python3 -u %h/.local/libexec/vivaldi-devtools-supervisor.py
+KillMode=process
+Restart=on-failure
+RestartSec=10s
+
+[Install]
+WantedBy=sway-xdg-autostart.target

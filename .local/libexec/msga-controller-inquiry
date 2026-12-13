@@ -3,6 +3,7 @@
 
 from dataclasses import dataclass
 import fcntl
+import getpass
 import html
 import json
 import os
@@ -25,7 +26,10 @@ def desktop_command(command):
     try:
         destination = DESKTOP_CONFIG.read_text().strip()
     except FileNotFoundError:
-        destination = ""
+        # No fixed desktop: the picker goes to whoever called. MSGA on another PC runs this
+        # handler over SSH, so its picker and notifications go back there; local MSGA stays local.
+        client = os.environ.get("SSH_CONNECTION", "").split(" ")[0]
+        destination = "" if client in ("", "127.0.0.1", "::1") else f"{getpass.getuser()}@{client}"
     if not destination:
         return ["/bin/sh", "-c", command]
     if destination.startswith("-") or any(char.isspace() for char in destination):

@@ -1,0 +1,16 @@
+[Unit]
+Description=Local WebDriver for Vivaldi
+Requires=vivaldi-devtools.service
+After=vivaldi-devtools.service
+PartOf=vivaldi-devtools.service
+
+[Service]
+# Fetch the ChromeDriver matching Vivaldi's Chromium when Vivaldi has been updated.
+ExecStartPre=-/usr/bin/python3 %h/.local/libexec/vivaldi-webdriver-update
+TimeoutStartSec=300
+ExecStart=/usr/bin/bwrap --unshare-all --share-net --die-with-parent --clearenv --setenv HOME /tmp --setenv LANG C --ro-bind /usr/lib64 /usr/lib64 --symlink usr/lib64 /lib64 --dev /dev --proc /proc --tmpfs /tmp --ro-bind %h/.local/share/vivaldi-webdriver/chromedriver /chromedriver -- /chromedriver --port=9515
+Restart=on-failure
+RestartSec=3s
+
+[Install]
+WantedBy=vivaldi-devtools.service

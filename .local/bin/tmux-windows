@@ -1,0 +1,397 @@
+#!/usr/bin/env python3
+"""Show tmux sessions from one or more hosts as Foot windows in this Sway desktop.
+
+  tmux-windows open [--host HOST] [--focus] [NAME ...]
+                          open a window for each session that has none (default: every session on
+                          every host), as tabs next to the other tmux windows; --focus brings the
+                          (last) named one forward
+  tmux-windows status --host HOST NAME
+                          print the session's window as one JSON line; exit 13 if it has none
+  tmux-windows layout    workspace 1: stacked tmux windows on the left half, Vivaldi on the right,
+                          on the output named in ~/.config/dotfiles/agent-output (default: leftmost)
+  tmux-windows login      once per Sway login: open every session, wait for Vivaldi, then layout
+  tmux-windows watch      keep alert read status in step: focusing a red tab tells its host, which
+                          clears the tab on every other desktop showing that session
+  tmux-windows tags on|off   show / hide the host tag in tmux tab titles ("9 controller")
+  tmux-windows urgent HOST NAME on|off   used by tmux-alert on the host
+  tmux-windows attach TAG NAME           what each window runs; reconnects after a network drop
+
+HOST is a host from ~/.config/dotfiles/tmux-hosts given by SSH destination, address or tag, or
+"local". Windows have the app-id tmux.<tag>.<name> and the bare session name as title.
+"""
+import argparse
+import fcntl
+import json
+import os
+import re
+from pathlib import Path
+import shlex
+import subprocess
+import sys
+import time
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "libexec"))
+import tmuxhosts as th  # noqa: E402
+
+RUNTIME = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+OUTPUT_FILE = th.CONFIG_DIR / "agent-output"
+SELF = str(Path(__file__).resolve())
+
+
+def log(msg):
+    print(msg, flush=True)
+
+
+def single(name):
+    """Hold a per-desktop lock for the life of this process, or exit if another one has it."""
+    lock = (RUNTIME / f"tmux-windows.{name}.lock").open("a")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        sys.exit(0)
+    return lock
+
+
+def need_sway():
+    if not th.find_sway_socket():
+        sys.exit("sway isn't running")
+
+
+def resolve(spec, hosts):
+    if spec in (None, "", th.LOCAL):
+        host = next((h for h in hosts if h.local), None)
+        return host or th.Host(th.LOCAL, th.own_address(), True)
+    for h in hosts:
+        if spec in (h.dest, h.address, h.tag):
+            return h
+    try:
+        address = th.address_of(spec)
+    except OSError:
+        address = None
+    host = next((h for h in hosts if h.address == address), None)
+    if host:
+        return host
+    sys.exit(f"{spec} is not in {th.HOSTS_FILE}")
+
+
+# ------------------------------------------------------------------ open
+def focused_id(tree):
+    return next((n["id"] for n, _, _ in th.walk(tree) if n.get("focused")), None)
+
+
+def open_windows(host, names, focus=False, quiet=False):
+    """Open missing windows for these sessions of one host; return their containers by name."""
+    tree = th.sway("-t", "get_tree")
+    have = {name: node for (tag, name), node in th.tmux_windows(tree).items() if tag == host.tag}
+    todo = [n for n in names if n not in have]
+    if todo:
+        prev = focused_id(tree)
+        # Anchor: the container holding the most tmux windows, so new ones join it as tabs.
+        counts = {}
+        for pattern in (th.APP_ID, re.compile(r"^foot$")):  # else the stack holding most terminals
+            for node, parent, ws in th.walk(tree):
+                if pattern.match(node.get("app_id") or "") and parent and parent.get("type") == "con" \
+                        and ws != "__i3_scratch":
+                    counts.setdefault(parent["id"], []).append(node["id"])
+            if counts:
+                break
+        if counts:
+            th.sway("[con_id=%d] focus" % max(counts.values(), key=len)[-1])
+        else:
+            th.sway("workspace number 1")
+        for name in todo:
+            run = f"{shlex.quote(SELF)} attach {host.tag} {name}"
+            th.sway("exec", f"foot --app-id={th.app_id(host, name)} -T {name} {run}")
+            if not quiet:
+                log(f"  opened {host.tag} {name}")
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            have = {name: node for (tag, name), node in th.tmux_windows().items() if tag == host.tag}
+            if all(n in have for n in todo):
+                break
+            time.sleep(0.3)
+        if prev is not None and not focus:
+            th.sway("[con_id=%d] focus" % prev, check=False)
+    if focus and names and names[-1] in have:
+        th.sway("[con_id=%d] focus" % have[names[-1]]["id"])
+    apply_unread(host, have)
+    return have
+
+
+def apply_unread(host, have):
+    """Turn tabs red for alerts on this host that no desktop has seen yet."""
+    r = host.run(["~/.local/bin/tmux-alert", "unread"], timeout=10)
+    if r.returncode:
+        return
+    for name in r.stdout.split():
+        node = have.get(name)
+        if node and not node.get("focused"):
+            th.sway(f"[con_id={node['id']}] urgent enable", check=False)
+
+
+def cmd_open(a):
+    need_sway()
+    hosts = th.configured_hosts()
+    targets = [resolve(a.host, hosts)] if a.host else hosts
+    for host in targets:
+        sessions = host.sessions()
+        names = a.names or sessions
+        unknown = [n for n in names if n not in sessions]
+        if unknown:
+            sys.exit(f"no such tmux session on {host.dest}: " + " ".join(unknown))
+        opened = open_windows(host, names, focus=a.focus)
+        if a.focus and names:
+            node = opened.get(names[-1])
+            print(json.dumps({"tag": host.tag, "name": names[-1], "con_id": node and node["id"]}))
+
+
+def cmd_status(a):
+    need_sway()
+    host = resolve(a.host, th.configured_hosts())
+    node = th.tmux_windows().get((host.tag, a.name)) or {}
+    print(json.dumps({"tag": host.tag, "name": a.name, "con_id": node.get("id"),
+                      **{k: bool(node.get(k)) for k in ("visible", "focused", "urgent")}}))
+    sys.exit(0 if node else 13)
+
+
+# ------------------------------------------------------------------ layout
+def is_browser(node):
+    return "vivaldi" in (node.get("app_id") or node.get("window_properties", {}).get("class") or "").lower()
+
+
+def windows():
+    return [(n, p, ws) for n, p, ws in th.walk(th.sway("-t", "get_tree")) if n.get("pid") and n.get("type") == "con"]
+
+
+def wait_for(pred, seconds):
+    end = time.time() + seconds
+    while time.time() < end:
+        hit = pred()
+        if hit:
+            return hit
+        time.sleep(0.5)
+    return None
+
+
+def target_output():
+    outputs = [o for o in th.sway("-t", "get_outputs") if o.get("active")]
+    try:
+        wanted = OUTPUT_FILE.read_text().strip()
+    except FileNotFoundError:
+        wanted = ""
+    if any(o["name"] == wanted for o in outputs):
+        return wanted
+    return min(outputs, key=lambda o: (o["rect"]["x"], o["rect"]["y"]))["name"]
+
+
+def layout():
+    need_sway()
+    cmd = th.sway
+    order = {h.tag: i for i, h in enumerate(th.configured_hosts())}
+    wins = windows()
+    terms = [n["id"] for n, _, ws in sorted(
+        ((n, p, ws) for n, p, ws in wins if th.APP_ID.match(n.get("app_id") or "") and ws != "__i3_scratch"),
+        key=lambda row: order.get(th.APP_ID.match(row[0]["app_id"])[1], 99))]
+    browser = next((n["id"] for n, _, ws in wins if is_browser(n) and ws == "1"), None) \
+        or next((n["id"] for n, _, _ in wins if is_browser(n)), None)
+    # Anything else tiled on workspace 1 joins the stack instead of breaking the layout.
+    for n, p, ws in wins:
+        if ws == "1" and n["id"] not in terms and n["id"] != browser and not (p and p.get("type") == "floating_con"):
+            terms.append(n["id"])
+    if not terms:
+        log("no tmux windows to lay out")
+        return
+    output = target_output()
+    shown = {o["name"]: o.get("current_workspace") for o in th.sway("-t", "get_outputs") if o.get("active")}
+    for con in terms + ([browser] if browser else []):
+        cmd(f"[con_id={con}] move container to workspace agent-staging")
+    cmd("workspace number 1")
+    cmd(f"move workspace to output {output}")
+    first = terms[0]
+    if browser:
+        cmd(f"[con_id={browser}] move container to workspace number 1")
+        cmd(f"[con_id={browser}] focus")
+        cmd("layout splith")
+    cmd(f"[con_id={first}] move container to workspace number 1")
+    if browser:
+        ws1 = next(n for n, _, _ in th.walk(th.sway("-t", "get_tree")) if n.get("type") == "workspace" and n["name"] == "1")
+        ids = [c["id"] for c in ws1["nodes"]]
+        if ids.index(first) > ids.index(browser):
+            cmd(f"[con_id={first}] move left")
+    cmd(f"[con_id={first}] splitv")
+    cmd(f"[con_id={first}] focus")
+    cmd("layout stacking")
+    cmd(f"[con_id={first}] mark --add _agent_stack")
+    for con in terms[1:]:
+        cmd(f"[con_id={con}] move container to mark _agent_stack")
+        cmd(f"[con_id={con}] mark --add _agent_stack")  # the next one goes after this one: keeps the order
+    cmd("unmark _agent_stack")
+    if browser:
+        cmd(f"[con_id={first}] focus")
+        cmd("focus parent")
+        cmd("resize set width 50 ppt")
+    # Other outputs go back to what they showed, never to the empty staging workspace.
+    names = {w["name"] for w in th.sway("-t", "get_workspaces")}
+    for out, ws in shown.items():
+        current = next((o.get("current_workspace") for o in th.sway("-t", "get_outputs") if o["name"] == out), None)
+        if out == output or current != "agent-staging":
+            continue
+        if ws in names and ws not in ("1", "agent-staging"):
+            back = ws
+        else:
+            back = str(next(n for n in range(2, 100) if str(n) not in names))
+        cmd(f"focus output {out}")
+        cmd(f"workspace {back}")
+        names.add(back)
+    # Anything else left in staging (e.g. a second browser window) goes where staging was shown.
+    staged = next((w for w in th.sway("-t", "get_workspaces") if w["name"] == "agent-staging"), None)
+    if staged:
+        home = next((o.get("current_workspace") for o in th.sway("-t", "get_outputs")
+                     if o["name"] == staged["output"]), None) or "2"
+        cmd(f'[workspace="^agent-staging$"] move container to workspace {home}')
+    cmd(f"[con_id={first}] focus")
+    log(f"workspace 1 on {output}: {len(terms)} terminals stacked" + (" | Vivaldi" if browser else ""))
+
+
+def browser_expected():
+    if any(is_browser(n) for n, _, _ in windows()):
+        return True
+    return subprocess.run(["systemctl", "--user", "--quiet", "is-enabled", "vivaldi-devtools.service"]).returncode == 0
+
+
+def cmd_login(a):
+    need_sway()
+    lock = single("login")
+    marker = RUNTIME / f"tmux-windows.login.{os.environ.get('SWAYSOCK', '').rsplit('.', 2)[-2]}"
+    if marker.exists() and not a.again:
+        return
+    marker.touch()
+    for host in th.configured_hosts():
+        deadline = time.time() + (0 if host.local else 60)  # the network may still be coming up
+        while (sessions := _try_sessions(host)) is None and time.time() < deadline:
+            time.sleep(3)
+        if sessions:
+            open_windows(host, sessions)
+        elif sessions is None:
+            log(f"  {host.dest}: unreachable, skipped")
+    if browser_expected() and wait_for(lambda: any(is_browser(n) for n, _, _ in windows()), 60):
+        time.sleep(2)  # let it map its restored windows before one is moved
+    layout()
+    del lock
+
+
+def _try_sessions(host):
+    try:
+        return host.sessions()
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+# ------------------------------------------------------------------ alerts
+def tag_of_host(spec):
+    if spec == th.LOCAL:
+        return th.tag_of(th.own_address())
+    return th.tag_of(spec.rsplit("@", 1)[-1])
+
+
+def cmd_urgent(a):
+    if not th.NAME.match(a.name) or not th.find_sway_socket():
+        return
+    node = th.tmux_windows().get((tag_of_host(a.host), a.name))
+    if node is None:
+        return
+    if a.state == "on" and node.get("focused"):
+        # Already in front of the operator: count it as seen everywhere.
+        host = th.host_by_tag(tag_of_host(a.host))
+        if host:
+            subprocess.Popen(host.command(["~/.local/bin/tmux-alert", "seen", a.name]),
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return
+    th.sway(f"[con_id={node['id']}] urgent {'enable' if a.state == 'on' else 'disable'}", check=False)
+
+
+def cmd_watch(a):
+    need_sway()
+    lock = single("watch")
+    hosts = {h.tag: h for h in th.configured_hosts()}
+    proc = subprocess.Popen(["swaymsg", "-r", "-m", "-t", "subscribe", '["window"]'],
+                            stdout=subprocess.PIPE, text=True)
+    for line in proc.stdout:
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        con = event.get("container") or {}
+        m = th.APP_ID.match(con.get("app_id") or "")
+        # Sway clears urgency shortly after a red tab is focused, and reports it as this event.
+        if event.get("change") != "urgent" or not m or con.get("urgent") or not con.get("focused"):
+            continue
+        host = hosts.get(m[1]) or th.host_by_tag(m[1], list(hosts.values()))
+        if host:
+            subprocess.Popen(host.command(["~/.local/bin/tmux-alert", "seen", m[2]]),
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    del lock
+
+
+def cmd_tags(a):
+    need_sway()
+    if a.state == "on":
+        for tag in {tag for tag, _ in th.tmux_windows()}:
+            th.sway(f'[app_id="^tmux\\.{tag}\\."] title_format "{tag} %title"', check=False)
+    else:
+        th.sway('[app_id="^tmux\\."] title_format "%title"', check=False)
+
+
+# ------------------------------------------------------------------ attach
+def cmd_attach(a):
+    if not th.NAME.match(a.name):
+        sys.exit(2)
+    host = th.host_by_tag(a.tag)
+    if host is None:
+        sys.exit(f"no host .{a.tag} in {th.HOSTS_FILE}")
+    if host.local:
+        os.execvp("tmux", ["tmux", "attach", "-t", "=" + a.name])
+    while True:
+        r = subprocess.run(["ssh", "-t", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=8",
+                            "-o", "ConnectTimeout=10", host.dest, "tmux", "attach", "-t", "=" + a.name])
+        if r.returncode != 255:
+            sys.exit(0)
+        sys.stdout.write(f"\033]2;{a.name}\007\r\n[connection lost; reconnecting to {a.name} in 3 s, Ctrl+C to close]\r\n")
+        sys.stdout.flush()
+        time.sleep(3)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("open")
+    p.add_argument("--host")
+    p.add_argument("--focus", action="store_true")
+    p.add_argument("names", nargs="*")
+    p = sub.add_parser("status")
+    p.add_argument("--host", required=True)
+    p.add_argument("name")
+    sub.add_parser("layout")
+    p = sub.add_parser("login")
+    p.add_argument("--again", action="store_true", help="run even if it already ran for this Sway")
+    sub.add_parser("watch")
+    p = sub.add_parser("tags")
+    p.add_argument("state", choices=["on", "off"])
+    p = sub.add_parser("urgent")
+    p.add_argument("host")
+    p.add_argument("name")
+    p.add_argument("state", choices=["on", "off"])
+    p = sub.add_parser("attach")
+    p.add_argument("tag")
+    p.add_argument("name")
+    a = ap.parse_args()
+    try:
+        {"open": cmd_open, "status": cmd_status, "layout": lambda a: layout(), "login": cmd_login, "watch": cmd_watch,
+         "tags": cmd_tags, "urgent": cmd_urgent, "attach": cmd_attach}[a.cmd](a)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as e:
+        sys.exit(f"tmux-windows {a.cmd}: {e}")
+
+
+if __name__ == "__main__":
+    main()

@@ -44,6 +44,13 @@ Run in a terminal as your normal desktop user and allow the package installation
 when prompted. Close Vivaldi for its preferences to be applied. Then log out and
 back in for the desktop environment and input permissions to take effect.
 Rerun the same command for updates. Existing configurations are backed up.
+The installer keeps a normal clone (an existing one in `~/dotfiles` or `~/.dotfiles`,
+otherwise a new `~/.dotfiles`) and links the configs into it, so `git pull` in that
+clone updates the desktop. A clone with local changes is left as it is.
+
+To keep a machine's own copy of one config folder, list its name (for example `foot`)
+in `~/.config/dotfiles/keep-local`. Per-machine Sway settings, such as outputs, go in
+`~/.config/sway/config.d/local*.conf`, which git ignores.
 
 ## Custom Sway controls
 
@@ -56,14 +63,15 @@ Rerun the same command for updates. Existing configurations are backed up.
 | Close a tab or window | Middle-click its tab or window border |
 | Focus the first / last tab in the active tabbed or stacked group | `Super+Home` / `Super+End` |
 | Move the current tab to the first / last position in its group | `Super+Shift+Home` / `Super+Shift+End` |
-| Find and focus an open tmux session's Foot window | `Super+t` |
+| Find a tmux session on any host and bring its Foot window forward | `Super+t` |
+| Show which host each tmux tab belongs to (`9 controller`) | Hold `Super+\`` |
 | Switch to the next / previous workspace | Hold the middle button away from tabs and borders, then flick left / right |
 | Click by tapping | Tap the touchpad |
 | Switch between US and Russian keyboard layouts | `Alt+Shift` or `Ctrl+Space` |
 | Use an additional Super key | `Caps Lock` |
 | Copy a screenshot of the current display / focused window / selected area | `Shift+Print` / `Shift+Alt+Print` / `Shift+Ctrl+Print` |
-| Record the screen / a selected area to `~/Videos` | `Super+Shift+Print` / `Super+Shift+Alt+Print` |
-| Stop recording | `Super+Shift+F9` |
+| Start, pause or resume recording the screen with [screenrec](.local/bin/screenrec) / record a selected area to `~/Videos` | `Super+Shift+Print` / `Super+Shift+Alt+Print` |
+| Stop and save the recording | `Super+Shift+F9` |
 | Pin / unpin a floating window across workspaces on its display | `Super+Shift+F10` |
 | Pause cmus playback | `Super+F11` |
 | Lock the screen | `Super+F12` |
@@ -73,14 +81,68 @@ The GIF uses real Vivaldi and Foot windows on an isolated **1368×800** display.
 Its recording source is [record-demo.py](scripts/record-demo.py). The browser CSS
 also has a separate [visual regression check](scripts/verify-vivaldi.sh).
 
+## Agent skills
+
+Two skills for coding agents running in tmux live in [skills](skills):
+
+- [surface](skills/surface/SKILL.md) shows a tmux session as a window on the
+  desktop you work from (this machine or the one you SSHed in from) and can bring it forward.
+- [vivaldi-pilot](skills/vivaldi-pilot/SKILL.md) drives your running Vivaldi on
+  that desktop through its CDP and WebDriver endpoints, tunnelled over SSH when remote.
+
+`setup.sh` links each one into `~/.claude/skills` (Claude Code) and
+`~/.agents/skills` (Codex).
+
 ## Workstation tools
 
-`Super+t` opens a local rofi menu for the local tmux server. To use a remote
-server, put its SSH destination in `~/.config/dotfiles/tmux-source` and give
-each remote Foot window a fixed title matching its tmux session name. The
-remote session order refreshes in the background.
+### tmux sessions as windows
 
-Run `./setup.sh --tools-only` from a checkout to link these helpers on an
+Every tmux session gets its own Foot window, titled with the session name. The
+sessions can come from this machine and from other machines. List their SSH
+destinations in `~/.config/dotfiles/tmux-hosts`, one per line:
+
+```
+me@10.147.17.9
+me@10.147.17.1
+```
+
+Each host is known by the last number of its address: `9`, `1`. Hold `Super+\``
+to see it on the tabs. Sessions on this machine attach directly, the rest over
+SSH, and a window reconnects by itself after a network drop. With no file, only
+this machine's sessions are shown.
+
+At login, `tmux-windows login` opens a window for every session. It then lays
+out workspace 1 with the tmux windows stacked on the left half and Vivaldi on the
+right. The output is the one named in `~/.config/dotfiles/agent-output`, or the
+leftmost. `tmux-windows open`, `tmux-windows layout` and `tmux-windows --help`
+work at any time.
+
+When Claude Code or Codex needs you, its session's tab turns red on every desktop
+that shows it. Focusing the tab on one desktop clears it everywhere. A desktop that
+opens the session later still shows alerts nobody has seen. On the tmux host,
+setup points Claude's Stop and Notification hooks and Codex's `notify` at
+`tmux-alert hook`. That rings the tmux bell, and the tmux config passes the bell
+on to the desktops. The tmux host needs SSH access to the desktops for this.
+
+On a tmux host, `agent-sessions` records the running Claude, Codex and omp sessions
+every minute. At the first login after a reboot, it restarts them in tmux.
+
+### Vivaldi with DevTools
+
+`vivaldi-devtools.service` keeps the default Vivaldi profile running, from the
+package or the Flatpak. DevTools listens only on `127.0.0.1:9222`.
+`vivaldi-webdriver.service` runs ChromeDriver on port 9515 in a sandbox, and it
+downloads the matching version after a Vivaldi update. Agents on this machine, or
+over an SSH tunnel, use these ports to work with your signed-in browser.
+
+### Optional services
+
+`./setup.sh --enable wayvnc` or `--enable syncthing` adds a user service for this
+machine, and each choice is remembered in `~/.config/dotfiles/features`.
+WayVNC reads its own `~/.config/wayvnc/config` and an `env` file in the same
+folder: `WAYVNC=` gives the binary, `WAYVNC_OUTPUT=` the output.
+
+Run `./setup.sh --tools-only` from a checkout to link only the commands, on an
 existing Sway desktop or tmux host.
 
 ### Agent inquiries
@@ -102,6 +164,10 @@ names as JSON. `--check` reports the foreground agent and composer state in
 the `controller` session. Install `python3-websockets` on the tmux host to
 queue inquiries for Codex sessions with a draft.
 
-When tmux and Sway run on separate machines, put the Sway PC's SSH destination
-in `~/.config/dotfiles/msga-desktop` on the tmux host. Both `msga-desktop` and
-`tmux-source` respect `XDG_CONFIG_HOME`.
+When tmux and Sway run on separate machines, the handler opens its menu on the
+desktop that called it over SSH. To always use one desktop, put its SSH
+destination in `~/.config/dotfiles/msga-desktop` on the tmux host.
+
+MSGA starts at login where `~/.local/bin/msga` exists. Commands such as
+`msga-slack` find the desktop you're working from with `operator-host`. It prints
+`local`, or the `user@address` you SSHed in from, also inside tmux.

@@ -1,0 +1,399 @@
+#!/usr/bin/env python3
+"""Record the Claude, Codex and omp sessions running on this machine and bring them back after a reboot.
+
+  agent-sessions snapshot             record what runs now, in the file for this boot
+  agent-sessions watch                snapshot every 60 s (Sway starts this at login)
+  agent-sessions list [FILE]          show a record (default: the last one from an earlier boot)
+  agent-sessions restore [--dry-run] [--file FILE] [--only NAME ...] [--gap SECONDS] [--once-per-boot]
+                                      start every recorded session that isn't running, each in its own
+                                      detached tmux session (8 s apart), then open their windows
+                                      with tmux-windows if this machine runs Sway
+
+Records live in ~/.local/state/agent-sessions/boots/<boot id>.json. A snapshot never replaces a
+record with an empty one, so the file for a boot holds the sessions that were running when it
+crashed. restore reads the newest record of an earlier boot, so it gives the same result every time
+it runs.
+"""
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import subprocess
+import sys
+import time
+
+HOME = Path.home()
+STATE = Path(os.environ.get("XDG_STATE_HOME") or HOME / ".local/state") / "agent-sessions"
+BOOTS = STATE / "boots"
+KEEP_BOOTS = 30
+UUIDISH = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+NAME_BAD = re.compile(r"[^A-Za-z0-9_-]")
+OMP_SUPERVISION = HOME / "Harness-Lite/omp-supervision.md"
+
+
+def boot_id():
+    return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+
+
+def log(msg):
+    print(msg, flush=True)
+
+
+# ------------------------------------------------------------------ processes
+def read_proc(pid):
+    try:
+        argv = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+        argv = [a.decode(errors="replace") for a in argv if a]
+        stat = Path(f"/proc/{pid}/stat").read_text()
+        fields = stat[stat.rindex(")") + 2:].split()
+        return {"pid": pid, "argv": argv, "comm": stat[stat.index("(") + 1:stat.rindex(")")],
+                "ppid": int(fields[1]), "tty": int(fields[4])}
+    except (OSError, ValueError):
+        return None
+
+
+def all_procs():
+    out = {}
+    for entry in os.listdir("/proc"):
+        if entry.isdigit():
+            p = read_proc(int(entry))
+            if p:
+                out[p["pid"]] = p
+    return out
+
+
+def open_files(pid):
+    try:
+        names = os.listdir(f"/proc/{pid}/fd")
+    except OSError:
+        return []
+    files = []
+    for n in names:
+        try:
+            files.append(os.readlink(f"/proc/{pid}/fd/{n}"))
+        except OSError:
+            pass
+    return files
+
+
+def cwd_of(pid):
+    try:
+        return os.readlink(f"/proc/{pid}/cwd")
+    except OSError:
+        return str(HOME)
+
+
+def environ_of(pid):
+    try:
+        raw = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
+    except OSError:
+        return {}
+    env = {}
+    for item in raw:
+        k, _, v = item.decode(errors="replace").partition("=")
+        if k:
+            env[k] = v
+    return env
+
+
+def program(p):
+    """claude | codex | omp for an agent's process, else None. Node/bun wrappers count too."""
+    argv = p["argv"]
+    if not argv:
+        return None
+    heads = [os.path.basename(argv[0])]
+    if heads[0] in ("node", "bun") and len(argv) > 1:
+        heads.append(os.path.basename(argv[1]))
+    for kind in ("claude", "codex", "omp"):
+        if kind in heads:
+            return kind
+    return None
+
+
+def option(argv, *names):
+    for i, a in enumerate(argv):
+        for n in names:
+            if a == n and i + 1 < len(argv):
+                return argv[i + 1]
+            if a.startswith(n + "="):
+                return a.split("=", 1)[1]
+    return None
+
+
+def session_of(kind, p):
+    """(session id, extra) for an interactive agent process, or None for anything else."""
+    argv, pid = p["argv"], p["pid"]
+    if kind == "claude":
+        try:
+            info = json.loads((HOME / ".claude/sessions" / f"{pid}.json").read_text())
+        except (OSError, ValueError):
+            return None
+        if info.get("kind") != "interactive" or info.get("entrypoint", "cli") != "cli":
+            return None
+        return info.get("sessionId"), {"model": option(argv, "--model")}
+    if kind == "codex":
+        if any(a in ("exec", "e", "mcp", "mcp-server", "app-server", "login", "proto") for a in argv[1:3]):
+            return None
+        for f in open_files(pid):
+            m = re.search(r"/\.codex/sessions/.*rollout-.*-([0-9a-f]{8}-[0-9a-f-]{27})\.jsonl$", f)
+            if m:
+                return m.group(1), {"model": option(argv, "-m", "--model")}
+        if "resume" in argv:
+            i = argv.index("resume")
+            if i + 1 < len(argv) and UUIDISH.match(argv[i + 1]):
+                return argv[i + 1], {"model": option(argv, "-m", "--model")}
+        return None
+    if kind == "omp":
+        for f in open_files(pid):
+            m = re.search(r"/\.omp/agent/sessions/[^/]+/[^/]*_([0-9a-f]{8}-[0-9a-f-]{27})\.jsonl$", f)
+            if m:
+                return m.group(1), {"model": option(argv, "--model")}
+        sid = option(argv, "--resume", "-r")
+        if sid and re.match(r"^[0-9a-f-]{8,}$", sid):
+            return sid, {"model": option(argv, "--model")}
+        return None
+    return None
+
+
+def tmux_panes():
+    try:
+        out = subprocess.run(["tmux", "list-panes", "-a", "-F", "#{pane_pid}\t#{session_name}"],
+                             capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
+    panes = {}
+    for line in out.splitlines():
+        pid, _, name = line.partition("\t")
+        if pid.isdigit():
+            panes[int(pid)] = name
+    return panes
+
+
+def tmux_sessions():
+    try:
+        r = subprocess.run(["tmux", "ls", "-F", "#{session_name}"], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    return r.stdout.split() if r.returncode == 0 else []
+
+
+def window_title(p, procs):
+    """The title of the foot window an agent runs in, from foot's own command line."""
+    while p:
+        if os.path.basename(p["argv"][0] if p["argv"] else "") == "foot":
+            t = option(p["argv"], "--title", "-T")
+            return t[3:] if t and t.startswith("hl:") else t
+        p = procs.get(p["ppid"])
+    return None
+
+
+def running_sessions():
+    """Every interactive agent session running now, one entry per session id."""
+    procs = all_procs()
+    panes = tmux_panes()
+    found = {}
+    for p in procs.values():
+        kind = program(p)
+        if not kind or p["tty"] == 0:
+            continue
+        got = session_of(kind, p)
+        if not got or not got[0]:
+            continue
+        sid, extra = got
+        tmux = None
+        q = p
+        while q:
+            if q["pid"] in panes:
+                tmux = panes[q["pid"]]
+                break
+            q = procs.get(q["ppid"])
+        name = tmux or environ_of(p["pid"]).get("HL_SESSION") or window_title(p, procs) or f"{kind}-{sid[:8]}"
+        entry = {"name": NAME_BAD.sub("-", name)[:60], "kind": kind, "id": sid, "cwd": cwd_of(p["pid"]),
+                 "tmux": tmux, "pid": p["pid"]}
+        entry.update({k: v for k, v in extra.items() if v})
+        prev = found.get(sid)
+        # Node wrapper and native binary both match; keep the one tmux or a name was found for.
+        if not prev or (entry["tmux"] and not prev["tmux"]):
+            found[sid] = entry
+    return list(found.values())
+
+
+# ------------------------------------------------------------------ records
+def write_json(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, indent=1) + "\n")
+    os.replace(tmp, path)
+
+
+def snapshot():
+    sessions = sorted(running_sessions(), key=lambda s: s["name"])
+    if not sessions:
+        return 0
+    path = BOOTS / f"{boot_id()}.json"
+    try:
+        old = json.loads(path.read_text())
+    except (OSError, ValueError):
+        old = {}
+    order = old.get("order", [])  # first-seen order, so the stack keeps its tab order
+    for s in sessions:
+        if s["name"] not in order:
+            order.append(s["name"])
+    data = {"boot": boot_id(), "saved": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "order": order,
+            "sessions": sorted(sessions, key=lambda s: order.index(s["name"]))}
+    if {k: v for k, v in old.items() if k != "saved"} != {k: v for k, v in data.items() if k != "saved"}:
+        write_json(path, data)
+    else:
+        os.utime(path)
+    for stale in sorted(BOOTS.glob("*.json"), key=lambda f: f.stat().st_mtime)[:-KEEP_BOOTS]:
+        stale.unlink(missing_ok=True)
+    return len(sessions)
+
+
+def previous_record():
+    here = boot_id()
+    files = sorted((f for f in BOOTS.glob("*.json") if f.stem != here), key=lambda f: f.stat().st_mtime)
+    if not files:
+        sys.exit(f"no record of an earlier boot in {BOOTS}")
+    return files[-1]
+
+
+def load(path):
+    data = json.loads(Path(path).read_text())
+    return data.get("sessions", []), data
+
+
+# ------------------------------------------------------------------ restore
+def resume_command(s):
+    sid = shlex.quote(s["id"])
+    model = s.get("model")
+    if s["kind"] == "claude":
+        return "claude --dangerously-skip-permissions" + (f" --model {shlex.quote(model)}" if model else "") + f" --resume {sid}"
+    if s["kind"] == "codex":
+        return "codex --yolo" + (f" -m {shlex.quote(model)}" if model else "") + f" resume {sid}"
+    if s["kind"] == "omp":
+        parts = ["omp", "--cwd", s["cwd"], "--approval-mode", "yolo", "--thinking", "max"]
+        if model:
+            parts += ["--model", model]
+        if OMP_SUPERVISION.exists():
+            parts += ["--append-system-prompt", str(OMP_SUPERVISION)]
+        return shlex.join(parts + ["--resume", s["id"]])
+    raise ValueError(f"unknown kind {s['kind']}")
+
+
+def pane_text(name):
+    r = subprocess.run(["tmux", "capture-pane", "-p", "-t", f"{name}:"], capture_output=True, text=True, timeout=5)
+    return r.stdout
+
+
+def skip_codex_update(name):
+    """Codex can open on an 'update available' menu; pick the second choice (skip) so it resumes."""
+    for _ in range(20):
+        time.sleep(1)
+        text = pane_text(name)
+        if re.search(r"update available|update now", text, re.I):
+            subprocess.run(["tmux", "send-keys", "-t", f"{name}:", "Down", "Enter"], timeout=5)
+            return
+        if re.search(r"(›|>)\s*$|context left|esc to interrupt", text, re.M):
+            return
+
+
+def restore(args):
+    marker = STATE / "restored" / boot_id()
+    if args.once_per_boot and marker.exists():
+        log("already restored in this boot")
+        return
+    path = Path(args.file) if args.file else previous_record()
+    sessions, data = load(path)
+    if args.only:
+        missing = [n for n in args.only if n not in {s["name"] for s in sessions}]
+        if missing:
+            sys.exit("not in the record: " + " ".join(missing))
+        sessions = [s for s in sessions if s["name"] in args.only]
+    log(f"record {path} ({data.get('saved', '?')}): {len(sessions)} sessions")
+    live = {s["id"]: s for s in running_sessions()}
+    have = set(tmux_sessions())
+    todo = []
+    for s in sessions:
+        if s["id"] in live:
+            log(f"  running   {s['name']} (as {live[s['id']]['name']})")
+        elif s["name"] in have:
+            log(f"  skip      {s['name']}: a tmux session with that name exists but runs something else")
+        else:
+            todo.append(s)
+            log(f"  start     {s['name']}  {s['kind']} {s['id']}  {s['cwd']}")
+    if args.dry_run:
+        return
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.touch()  # before starting anything: a Sway restart mid-way must not start a second round
+    for f in marker.parent.iterdir():
+        if f != marker and f.stat().st_mtime < time.time() - 90 * 86400:
+            f.unlink(missing_ok=True)
+    for i, s in enumerate(todo):
+        cwd = s["cwd"] if os.path.isdir(s["cwd"]) else str(HOME)
+        cmd = resume_command(s)
+        r = subprocess.run(["tmux", "new-session", "-d", "-s", s["name"], "-c", cwd, "-e", "COLORTERM=truecolor", cmd],
+                           capture_output=True, text=True, timeout=10)
+        if r.returncode:
+            log(f"  FAILED    {s['name']}: {r.stderr.strip()}")
+            continue
+        log(f"  started   {s['name']}")
+        if s["kind"] == "codex":
+            skip_codex_update(s["name"])
+        if i + 1 < len(todo):
+            time.sleep(args.gap)  # crashes here are memory livelocks; don't start everything at once
+    snapshot()
+    if not args.no_layout:
+        show_windows()
+
+
+# ------------------------------------------------------------------ windows
+def show_windows():
+    """Hand the restored sessions to this machine's Sway, if it has one (tmux-windows does the layout)."""
+    windows = HOME / ".local/bin/tmux-windows"
+    if not windows.exists():
+        return
+    for args in (["open", "--host", "local"], ["layout"]):
+        r = subprocess.run([str(windows), *args], capture_output=True, text=True, timeout=300)
+        log(f"  tmux-windows {' '.join(args)}: {(r.stdout + r.stderr).strip() or 'ok'}")
+
+
+# ------------------------------------------------------------------ main
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("snapshot")
+    sub.add_parser("watch")
+    ls = sub.add_parser("list")
+    ls.add_argument("file", nargs="?")
+    rs = sub.add_parser("restore")
+    rs.add_argument("--file")
+    rs.add_argument("--only", nargs="+")
+    rs.add_argument("--dry-run", action="store_true")
+    rs.add_argument("--no-layout", action="store_true")
+    rs.add_argument("--gap", type=float, default=8)
+    rs.add_argument("--once-per-boot", action="store_true", help="do nothing if a restore already ran since boot (Sway login)")
+    a = ap.parse_args()
+
+    if a.cmd == "snapshot":
+        log(f"{snapshot()} sessions recorded")
+    elif a.cmd == "watch":
+        while True:
+            try:
+                snapshot()
+            except Exception as e:  # keep watching through a full disk or a tmux restart
+                print(f"agent-sessions: snapshot failed: {e}", file=sys.stderr, flush=True)
+            time.sleep(60)
+    elif a.cmd == "list":
+        sessions, data = load(a.file or previous_record())
+        log(f"boot {data.get('boot')} saved {data.get('saved')}")
+        for s in sessions:
+            log(f"  {s['name']:32s} {s['kind']:6s} {s['id']}  {s['cwd']}")
+    elif a.cmd == "restore":
+        restore(a)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,62 @@
+#!/usr/bin/env python3
+"""Keep ~/.local/share/vivaldi-webdriver/chromedriver on the Chromium major version Vivaldi runs.
+
+Reads the version from Vivaldi's DevTools endpoint (waits up to 90 s for it), and downloads the
+matching ChromeDriver from Chrome for Testing only when the installed one differs.
+"""
+import io
+import json
+import re
+from pathlib import Path
+import subprocess
+import sys
+import time
+import urllib.request
+import zipfile
+
+DEST = Path.home() / ".local/share/vivaldi-webdriver/chromedriver"
+INDEX = "https://googlechromelabs.github.io/chrome-for-testing/latest-versions-per-milestone-with-downloads.json"
+
+
+def browser_major():
+    end = time.time() + 90
+    while time.time() < end:
+        try:
+            with urllib.request.urlopen("http://127.0.0.1:9222/json/version", timeout=2) as r:
+                # "Browser" carries Vivaldi's own version; the user agent has Chromium's.
+                return re.search(r"Chrome/(\d+)\.", json.load(r)["User-Agent"])[1]
+        except (OSError, ValueError, KeyError, TypeError):
+            time.sleep(3)
+    sys.exit("Vivaldi DevTools is not answering on 127.0.0.1:9222")
+
+
+def driver_major():
+    try:
+        out = subprocess.run([str(DEST), "--version"], capture_output=True, text=True, timeout=10).stdout
+        return out.split()[1].split(".")[0]
+    except (OSError, IndexError, subprocess.SubprocessError):
+        return None
+
+
+def main():
+    want = browser_major()
+    if driver_major() == want:
+        return
+    with urllib.request.urlopen(INDEX, timeout=30) as r:
+        milestone = json.load(r)["milestones"].get(want)
+    if not milestone:
+        sys.exit(f"Chrome for Testing has no ChromeDriver for Chromium {want}")
+    url = next(d["url"] for d in milestone["downloads"]["chromedriver"] if d["platform"] == "linux64")
+    with urllib.request.urlopen(url, timeout=120) as r:
+        archive = zipfile.ZipFile(io.BytesIO(r.read()))
+    data = archive.read("chromedriver-linux64/chromedriver")
+    DEST.parent.mkdir(parents=True, exist_ok=True)
+    stage = DEST.with_suffix(".new")
+    stage.write_bytes(data)
+    stage.chmod(0o755)
+    stage.replace(DEST)
+    print(f"ChromeDriver {milestone['version']} installed for Chromium {want}")
+
+
+if __name__ == "__main__":
+    main()

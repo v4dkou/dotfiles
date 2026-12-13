@@ -1,0 +1,29 @@
+#!/bin/sh
+# Print where the operator's desktop (Sway, Vivaldi, KeePassXC, notifications) is,
+# as seen from the shell this runs in:
+#   local          the operator sits at this machine
+#   USER@ADDRESS   the operator reached this shell over SSH from ADDRESS
+#
+# Inside tmux, the session's SSH_CONNECTION is used: tmux refreshes it whenever a
+# client attaches, so it follows the machine the operator last attached from.
+# OPERATOR_HOST overrides the detection (`local` or an SSH destination).
+set -eu
+
+if [ -n "${OPERATOR_HOST:-}" ]; then
+    printf '%s\n' "$OPERATOR_HOST"
+    exit 0
+fi
+
+connection=${SSH_CONNECTION:-}
+if [ -n "${TMUX:-}" ] && line=$(tmux show-environment SSH_CONNECTION 2>/dev/null); then
+    case "$line" in
+        SSH_CONNECTION=*) connection=${line#SSH_CONNECTION=} ;;
+        *) connection= ;;  # "-SSH_CONNECTION": the last client attached locally
+    esac
+fi
+
+client=${connection%% *}
+case "$client" in
+    ""|127.*|::1|"$connection") echo local ;;
+    *) printf '%s@%s\n' "$(id -un)" "$client" ;;
+esac
