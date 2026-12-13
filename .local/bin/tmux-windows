@@ -215,23 +215,41 @@ def is_output(o, spec):
     return spec in (o["name"], description(o), o.get("serial"))
 
 
-def configured_presets(outputs):
-    """{connector: preset} from ~/.config/dotfiles/layout, in file order."""
+GRID_CELLS = {"stack": 1, "browser": 5}  # grid cells, 1-4 top row and 5-8 bottom row, left to right
+
+
+def configured(outputs):
+    """{connector: (preset, {option: value})} from ~/.config/dotfiles/layout, in file order.
+
+    A line is `<monitor> <preset> [stack=N] [browser=N]`; the monitor may contain spaces."""
     try:
         lines = LAYOUT_FILE.read_text().splitlines()
     except FileNotFoundError:
         return {}
-    presets = {}
+    found = {}
     for line in lines:
-        spec, _, preset = line.split("#", 1)[0].strip().rpartition(" ")
-        if not spec and not preset:
+        words = line.split("#", 1)[0].split()
+        options = {}
+        while words and "=" in words[-1]:
+            key, _, value = words.pop().partition("=")
+            if key not in GRID_CELLS or not value.isdigit() or not 1 <= int(value) <= 8:
+                raise ValueError(f"Bad option in {LAYOUT_FILE}: {key}={value} (stack=1..8, browser=1..8)")
+            options[key] = int(value)
+        if not words:
             continue
+        preset, spec = words[-1], " ".join(words[:-1])
         if preset not in PRESETS:
             raise ValueError(f"Bad line in {LAYOUT_FILE}: {line!r} (presets: {', '.join(PRESETS)})")
+        if len(set({**GRID_CELLS, **options}.values())) < len(GRID_CELLS):
+            raise ValueError(f"Bad line in {LAYOUT_FILE}: {line!r} (stack and browser need different cells)")
         for o in outputs:
-            if is_output(o, spec.strip()):
-                presets[o["name"]] = preset
-    return presets
+            if is_output(o, spec):
+                found[o["name"]] = (preset, options)
+    return found
+
+
+def configured_presets(outputs):
+    return {name: preset for name, (preset, _) in configured(outputs).items()}
 
 
 def target_output(outputs):
@@ -305,52 +323,47 @@ def agent_sessions():
 
 
 def chain(cons):
-    """Put each container right after the one before it, in its parent."""
+    """Commands putting each container right after the one before it, in its parent."""
+    out = []
     for prev, con in zip(cons, cons[1:]):
-        th.sway(f"[con_id={prev}] mark --add _agent_chain")
-        th.sway(f"[con_id={con}] move container to mark _agent_chain")
-    th.sway("unmark _agent_chain")
+        out += [f"[con_id={prev}] mark --add _agent_chain", f"[con_id={con}] move container to mark _agent_chain"]
+    return out + ["unmark _agent_chain"] * (len(cons) > 1)
 
 
 def group(cons, layout):
-    """Wrap the first (placed) container in a group of this layout and add the rest after it."""
-    th.sway(f"[con_id={cons[0]}] splitv")
-    th.sway(f"[con_id={cons[0]}] focus")
-    th.sway(f"layout {layout}")
-    chain(cons)
+    """Commands wrapping the first (placed) container in a group of this layout, the rest after it."""
+    return [f"[con_id={cons[0]}] splitv", f"[con_id={cons[0]}] focus", f"layout {layout}"] + chain(cons)
 
 
-def place_workbench(wins, output):
+def workbench_commands(wins, output):
     """KeePassXC and Obsidian as one floating tabbed group in the upper left of workspace 1."""
     wb = sorted((n for n, _, ws in wins if is_workbench(n) and ws != "__i3_scratch"),
                 key=lambda n: WORKBENCH.index(next(a for a in WORKBENCH if a in kind(n))))
     if not wb:
-        return
+        return []
     parents = {p["id"]: p for n, p, _ in wins if n in wb}
     p = next(iter(parents.values()))
+    first = wb[0]["id"]
+    out = []
     if len(parents) > 1 or p.get("type") != "floating_con" or len(p["nodes"]) != len(wb):
-        first = wb[0]["id"]
-        th.sway(f"[con_id={first}] move container to workspace number 1")
-        th.sway(f"[con_id={first}] floating enable")
-        group([n["id"] for n in wb], "tabbed")
-        p = next(p for n, p, _ in windows() if n["id"] == first)
+        out += [f"[con_id={first}] move container to workspace number 1", f"[con_id={first}] floating enable"]
+        out += group([n["id"] for n in wb], "tabbed")
     r = output["rect"]
     x, y, w, h = (round(f * size) for f, size in zip(WORKBENCH_RECT, (r["width"], r["height"]) * 2))
-    th.sway(f"[con_id={p['id']}] move container to workspace number 1")
-    th.sway(f"[con_id={p['id']}] resize set {w} px {h} px")
-    th.sway(f"[con_id={p['id']}] move absolute position {r['x'] + x} {r['y'] + y}")
+    return out + [f"[con_id={first}] focus", "focus parent", "move container to workspace number 1",
+                  f"resize set {w} px {h} px", f"move absolute position {r['x'] + x} {r['y'] + y}"]
 
 
 def layout(output=None, preset=None, login=False):
     """Lay out workspace 1 on the agent monitor (or this one) with its preset (or this one)."""
     need_sway()
-    cmd = th.sway
     outputs = active_outputs()
     out = next((o for o in outputs if o["name"] == output), None) or target_output(outputs)
     state = load_state()
+    preset_cfg, options = configured(outputs).get(out["name"], ("stack", {}))
     if not preset:
         saved = None if login else state.get("preset", {}).get(state_key(out))
-        preset = saved or configured_presets(outputs).get(out["name"], "stack")
+        preset = saved or preset_cfg
     tree = th.sway("-t", "get_tree")
     if state.get("shown", "stack") == "stack" and not login and shown_stack(tree):
         state["stack"] = shown_stack(tree)  # the order as the user left it
@@ -377,52 +390,61 @@ def layout(output=None, preset=None, login=False):
         by_key = {n["app_id"]: n for n in terms}
         tiles = [by_key[k] for k in (f"tmux.{tag}.{name}" for tag, name in agent_sessions()) if k in by_key][:6]
     stack = [n["id"] for n in terms if n not in tiles]
-    cells = [n["id"] for n in tiles] + stack[:1] + tabs[:1]
-    rows = [cells[:4], cells[4:]] if preset == "grid" else [cells]
-    shown = {o["name"]: o.get("current_workspace") for o in outputs}
+    if preset == "grid":
+        cells = {"stack": stack[:1], "browser": tabs[:1]}
+        where = {**GRID_CELLS, **options}
+        fill = iter(n["id"] for n in tiles)
+        grid = []
+        for i in range(1, 9):
+            role = next((k for k, c in where.items() if c == i), None)
+            con = (cells[role][:1] or [None])[0] if role else next(fill, None)
+            if con is not None:
+                grid.append((i, con))
+        rows = [[c for i, c in grid if i <= 4], [c for i, c in grid if i > 4]]
+    else:
+        rows = [stack[:1] + tabs[:1]]
+    rows = [row for row in rows if row]
+    first_cell = rows[0][0]
     tiled_workbench = [n["id"] for n, p, ws in wins
                        if is_workbench(n) and p.get("type") != "floating_con" and ws != "__i3_scratch"]
-    for con in stack + [n["id"] for n in tiles] + tabs + tiled_workbench:
-        cmd(f"[con_id={con}] move container to workspace agent-staging")
-    cmd("workspace number 1")
-    cmd(f"move workspace to output {out['name']}")
-    place_workbench(windows(), out)
-    rows = [row for row in rows if row]
-    cmd(f"[con_id={rows[0][0]}] move container to workspace number 1")
-    cmd(f"[con_id={rows[0][0]}] splitv")
-    chain([row[0] for row in rows])  # rows top to bottom, then each row's cells left to right
+    shown = {o["name"]: o.get("current_workspace") for o in outputs}
+
+    # One batch: Sway applies it in a single pass, so switching is quick and doesn't flicker.
+    cmds = [f"[con_id={con}] move container to workspace agent-staging"
+            for con in stack + [n["id"] for n in tiles] + tabs + tiled_workbench]
+    cmds += ["workspace number 1", f"move workspace to output {out['name']}"]
+    cmds += workbench_commands(wins, out)
+    cmds += [f"[con_id={first_cell}] move container to workspace number 1", f"[con_id={first_cell}] splitv"]
+    cmds += chain([row[0] for row in rows])  # rows top to bottom, then each row's cells left to right
     for row in rows:
-        cmd(f"[con_id={row[0]}] splith")
-        chain(row)
+        cmds += [f"[con_id={row[0]}] splith"] + chain(row)
     if stack:
-        group(stack, "stacking")
+        cmds += group(stack, "stacking")
     if tabs:
-        group(tabs, "tabbed")
-        cmd(f"[con_id={tabs[0]}] focus")
+        cmds += group(tabs, "tabbed") + [f"[con_id={tabs[0]}] focus"]
         if preset == "stack" and stack:
-            cmd(f"[con_id={stack[0]}] focus")
-            cmd("focus parent")
-            cmd("resize set width 50 ppt")
-    # Other outputs go back to what they showed, never to the empty staging workspace.
+            cmds += [f"[con_id={stack[0]}] focus", "focus parent", "resize set width 50 ppt"]
+    failed = [r.get("error") for r in th.sway("; ".join(cmds), check=False) if not r.get("success", True)]
+    if failed:
+        log(f"  {len(failed)} layout steps failed: {failed[0]}")
+
+    # Other outputs go back to what they showed, never to the empty staging workspace; anything else
+    # left in staging (e.g. a second browser window) goes where staging was shown.
     names = {w["name"] for w in th.sway("-t", "get_workspaces")}
+    current = {o["name"]: o.get("current_workspace") for o in th.sway("-t", "get_outputs")}
+    cmds = []
     for name, ws in shown.items():
-        current = next((o.get("current_workspace") for o in th.sway("-t", "get_outputs") if o["name"] == name), None)
-        if name == out["name"] or current != "agent-staging":
+        if name == out["name"] or current.get(name) != "agent-staging":
             continue
-        if ws in names and ws not in ("1", "agent-staging"):
-            back = ws
-        else:
-            back = str(next(n for n in range(2, 100) if str(n) not in names))
-        cmd(f"focus output {name}")
-        cmd(f"workspace {back}")
+        back = ws if ws in names and ws not in ("1", "agent-staging") \
+            else str(next(n for n in range(2, 100) if str(n) not in names))
+        cmds += [f'[workspace="^agent-staging$"] move container to workspace {back}',
+                 f"focus output {name}", f"workspace {back}"]
         names.add(back)
-    # Anything else left in staging (e.g. a second browser window) goes where staging was shown.
-    staged = next((w for w in th.sway("-t", "get_workspaces") if w["name"] == "agent-staging"), None)
-    if staged:
-        home = next((o.get("current_workspace") for o in th.sway("-t", "get_outputs")
-                     if o["name"] == staged["output"]), None) or "2"
-        cmd(f'[workspace="^agent-staging$"] move container to workspace {home}')
-    cmd(f"[con_id={cells[0]}] focus")
+    if "agent-staging" in names and not cmds:
+        cmds.append('[workspace="^agent-staging$"] move container to workspace 2')
+    cmds.append(f"[con_id={first_cell}] focus")
+    th.sway("; ".join(cmds), check=False)
     state.setdefault("preset", {})[state_key(out)] = preset
     state["shown"] = preset
     save_state(state)

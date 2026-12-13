@@ -121,13 +121,16 @@ monitor its preset, one line per monitor:
 
 ```
 DP-2 stack
-Dell Inc. DELL U2720Q 8LXMZ13 grid
+Dell Inc. DELL U2720Q 8LXMZ13 grid stack=4 browser=8
 ```
 
 - `stack` (the default): the tmux windows stacked on the left half, Vivaldi and
   MSGA as tabs on the right.
 - `grid`: a 2×4 grid of the six Claude, Codex or omp sessions with the latest tmux
-  activity, a stack of all other windows, and Vivaldi with MSGA.
+  activity, a stack of all other windows, and Vivaldi with MSGA. The cells are
+  numbered 1–4 on the top row and 5–8 below. By default the stack is in the top-left
+  cell (`stack=1`) and the browser in the bottom-left one (`browser=5`). Set either
+  at the end of the line.
 
 `Super+Tab` switches between them and remembers the choice in
 `~/.local/state/tmux-windows`. The stack comes back in the order you left it.

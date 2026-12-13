@@ -135,11 +135,43 @@ def find_sway_socket():
     return bool(os.environ.get("SWAYSOCK"))
 
 
+IPC_TYPES = {"command": 0, "get_workspaces": 1, "get_outputs": 3, "get_tree": 4}
+
+
+def ipc(kind, payload=""):
+    """One request over Sway's socket: much faster than starting swaymsg for each command."""
+    import socket as sock
+    import struct
+    with sock.socket(sock.AF_UNIX, sock.SOCK_STREAM) as s:
+        s.settimeout(10)
+        s.connect(os.environ["SWAYSOCK"])
+        data = payload.encode()
+        s.sendall(b"i3-ipc" + struct.pack("=II", len(data), IPC_TYPES[kind]) + data)
+        head = b""
+        while len(head) < 14:
+            chunk = s.recv(14 - len(head))
+            if not chunk:
+                raise OSError("Sway closed the IPC socket")
+            head += chunk
+        size = struct.unpack("=I", head[6:10])[0]
+        body = bytearray()
+        while len(body) < size:
+            chunk = s.recv(size - len(body))
+            if not chunk:
+                raise OSError("Sway closed the IPC socket")
+            body += chunk
+    return json.loads(body)
+
+
 def sway(*args, check=True):
-    r = subprocess.run(["swaymsg", "-r", *args], capture_output=True, text=True, timeout=10)
-    out = json.loads(r.stdout) if r.stdout.strip() else None
-    if check and (r.returncode or (isinstance(out, list) and not all(x.get("success", True) for x in out))):
-        raise RuntimeError(f"swaymsg {' '.join(args)}: {r.stdout.strip() or r.stderr.strip()}")
+    """sway("-t", "get_tree") for a query; otherwise the args form one command (several, joined by ";")."""
+    if args[:1] == ("-t",):
+        return ipc(args[1])
+    command = " ".join(args)
+    out = ipc("command", command)
+    if check and not all(x.get("success", True) for x in out):
+        errors = "; ".join(x.get("error", "?") for x in out if not x.get("success", True))
+        raise RuntimeError(f"sway: {command[:200]}: {errors}")
     return out
 
 
