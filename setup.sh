@@ -100,6 +100,19 @@ install_units() {
     done
 }
 
+# A tmux host without Sway records its agent sessions from a user service (a desktop's Sway config
+# starts the same `agent-sessions watch`), so the desktop that lists it can restore them after a reboot.
+install_session_recorder() {
+    command -v sway >/dev/null 2>&1 && return 0
+    command -v systemctl >/dev/null 2>&1 && command -v tmux >/dev/null 2>&1 || return 0
+    mkdir -p "$HOME_UNITS"
+    link_path "$REPO_UNITS/agent-sessions.service" "$HOME_UNITS/agent-sessions.service" "agent-sessions.service"
+    systemctl --user daemon-reload && systemctl --user enable --now agent-sessions.service >/dev/null 2>&1 \
+        || echo "Could not start agent-sessions.service" >&2
+    loginctl show-user "$USER" -p Linger 2>/dev/null | grep -q yes \
+        || echo "Run 'loginctl enable-linger' so agent sessions are recorded without a login."
+}
+
 # Agent skills: Claude Code reads ~/.claude/skills, Codex reads ~/.agents/skills.
 install_skills() {
     local source name dir
@@ -151,6 +164,7 @@ if [ "${1:-}" = "--tools-only" ]; then
     fi
     install_local_bins
     install_workstation_helpers
+    install_session_recorder
     install_skills
     exit 0
 fi
@@ -181,6 +195,7 @@ for SOURCE in "$REPO_CONFIG"/*; do
 done
 install_tmux_config
 install_units
+install_session_recorder
 install_skills
 python3 "$REPO_DIR/scripts/install-agent-hooks.py" || echo "Could not wire the agent alert hooks" >&2
 

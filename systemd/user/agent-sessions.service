@@ -1,0 +1,15 @@
+# For a tmux host without Sway (on a desktop, Sway starts the same command at login):
+# record the running Claude, Codex and omp sessions every minute, so that the desktop that lists
+# this host in ~/.config/dotfiles/tmux-hosts can restart them after this host reboots.
+# Needs lingering to run without a login: loginctl enable-linger
+[Unit]
+Description=Record running agent sessions for restore after a reboot
+
+[Service]
+Type=simple
+ExecStart=%h/.local/libexec/agent-sessions watch
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=default.target

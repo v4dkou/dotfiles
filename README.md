@@ -153,8 +153,15 @@ setup points Claude's Stop and Notification hooks and Codex's `notify` at
 `tmux-alert hook`. That rings the tmux bell, and the tmux config passes the bell
 on to the desktops. The tmux host needs SSH access to the desktops for this.
 
-On a tmux host, `agent-sessions` records the running Claude, Codex and omp sessions
-every minute. At the first login after a reboot, it restarts them in tmux.
+Every tmux host records its own running Claude, Codex and omp sessions every minute
+with `agent-sessions watch`: Sway starts it on a desktop, and `agent-sessions.service`
+runs it on a host without Sway (`./setup.sh --tools-only` installs it there). At the
+first login after a reboot, the desktop restarts the sessions of every host in
+`tmux-hosts` that rebooted since its last record, and opens their windows. A host that
+reboots while the desktop stays up is restored within a minute or two. A host that
+can't be reached is tried again every minute. `agent-sessions restore --dry-run`
+shows, host by host, what would start; the log is
+`~/.local/state/agent-sessions/restore.log`.
 
 ### Vivaldi with DevTools
 

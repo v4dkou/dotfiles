@@ -1,18 +1,24 @@
 #!/usr/bin/env python3
-"""Record the Claude, Codex and omp sessions running on this machine and bring them back after a reboot.
+"""Record the Claude, Codex and omp sessions running on each tmux host and bring them back after a reboot.
 
-  agent-sessions snapshot             record what runs now, in the file for this boot
-  agent-sessions watch                snapshot every 60 s (Sway starts this at login)
+  agent-sessions snapshot             record what runs on this machine now, in the file for this boot
+  agent-sessions watch                snapshot every 60 s; on a machine that lists other hosts in
+                                      ~/.config/dotfiles/tmux-hosts, also restore a host that rebooted
   agent-sessions list [FILE]          show a record (default: the last one from an earlier boot)
-  agent-sessions restore [--dry-run] [--file FILE] [--only NAME ...] [--gap SECONDS] [--once-per-boot]
-                                      start every recorded session that isn't running, each in its own
-                                      detached tmux session (8 s apart), then open their windows
-                                      with tmux-windows if this machine runs Sway
+  agent-sessions restore [--dry-run] [--host HOST ...] [--only NAME ...] [--gap SECONDS] [--once-per-boot]
+                                      on every host in tmux-hosts (default: this machine only): start each
+                                      recorded session that isn't running, in its own detached tmux session
+                                      (8 s apart), then open the windows with tmux-windows if Sway runs here
+  agent-sessions restore --local ...  the same for this machine alone, without windows
 
-Records live in ~/.local/state/agent-sessions/boots/<boot id>.json. A snapshot never replaces a
-record with an empty one, so the file for a boot holds the sessions that were running when it
-crashed. restore reads the newest record of an earlier boot, so it gives the same result every time
-it runs.
+Every host records itself: Sway starts `watch` on a desktop, agent-sessions.service on a host without
+Sway. Records live on the host they describe, in ~/.local/state/agent-sessions/boots/<boot id>.json.
+A snapshot never replaces a record with an empty one, so the file for a boot holds the sessions that
+were running when it crashed. A host restores from its newest record of an earlier boot, so restore
+gives the same result every time it runs.
+
+restore sends this file to each remote host over SSH and runs it there as `restore --local`, so the
+hosts need no matching copy for a restore; they need their own copy only to record.
 """
 import argparse
 import fcntl
@@ -21,6 +27,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import time
@@ -32,14 +39,25 @@ KEEP_BOOTS = 30
 UUIDISH = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 NAME_BAD = re.compile(r"[^A-Za-z0-9_-]")
 OMP_SUPERVISION = HOME / "Harness-Lite/omp-supervision.md"
+EVENT = "@@ "
+BUSY = 75  # exit status: another restore holds the lock
 
 
 def boot_id():
     return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
 
 
+OUT = sys.stdout
+
+
 def log(msg):
-    print(msg, flush=True)
+    print(msg, file=OUT, flush=True)
+
+
+def event(args, **data):
+    """A line for the `restore` that runs this one on a host (see run_host)."""
+    if args.events:
+        log(EVENT + json.dumps(data))
 
 
 # ------------------------------------------------------------------ processes
@@ -253,11 +271,13 @@ def snapshot():
     return len(sessions)
 
 
-def previous_record():
+def previous_record(required=True):
     here = boot_id()
     files = sorted((f for f in BOOTS.glob("*.json") if f.stem != here), key=lambda f: f.stat().st_mtime)
     if not files:
-        sys.exit(f"no record of an earlier boot in {BOOTS}")
+        if required:
+            sys.exit(f"no record of an earlier boot in {BOOTS}")
+        return None
     return files[-1]
 
 
@@ -301,54 +321,86 @@ def skip_codex_update(name):
             return
 
 
-def restore(args):
-    STATE.mkdir(parents=True, exist_ok=True)
-    lock = open(STATE / "restore.lock", "w")
+def recording_status(live):
+    """One line on whether this machine is being recorded, for --dry-run."""
+    path = BOOTS / f"{boot_id()}.json"
     try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        log("another restore is running")
-        return
-    marker = STATE / "restored" / boot_id()
+        age = int(time.time() - path.stat().st_mtime)
+        count = len(load(path)[0])
+    except (OSError, ValueError):
+        return f"NOT RECORDED: no record for this boot ({len(live)} sessions running); is `agent-sessions watch` running?"
+    if age > 300:
+        return f"NOT RECORDED for {age // 60} min: this boot's record has {count} sessions ({len(live)} running)"
+    return f"recorded {age} s ago: {count} sessions ({len(live)} running)"
+
+
+def restore_local(args):
+    """Restore this machine's sessions. Exit status: 0 done, 1 some sessions failed, BUSY locked."""
+    here = boot_id()
+    marker = STATE / "restored" / here
+    if not args.dry_run:
+        STATE.mkdir(parents=True, exist_ok=True)
+        lock = open(STATE / "restore.lock", "w")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            log("another restore is running")
+            event(args, event="done", status="busy", boot=here)
+            return BUSY
+    live = {s["id"]: s for s in running_sessions()}
+    have = tmux_sessions()
+    if args.dry_run:
+        log(f"boot {here}, up {int(float(Path('/proc/uptime').read_text().split()[0]) // 60)} min; {recording_status(live)}")
     if args.once_per_boot and marker.exists():
         log("already restored in this boot")
-        return
-    path = Path(args.file) if args.file else previous_record()
-    sessions, data = load(path)
-    if args.only:
-        missing = [n for n in args.only if n not in {s["name"] for s in sessions}]
-        if missing:
-            sys.exit("not in the record: " + " ".join(missing))
-        sessions = [s for s in sessions if s["name"] in args.only]
-    log(f"{time.strftime('%F %T')} record {path} ({data.get('saved', '?')}): {len(sessions)} sessions")
-    live = {s["id"]: s for s in running_sessions()}
-    have = set(tmux_sessions())
-    todo = []
-    for s in sessions:
-        if s["id"] in live:
-            log(f"  running   {s['name']} (as {live[s['id']]['name']})")
-        elif s["name"] in have:
-            log(f"  skip      {s['name']}: a tmux session with that name exists but runs something else")
-        else:
-            todo.append(s)
-            log(f"  start     {s['name']}  {s['kind']} {s['id']}  {s['cwd']}")
+        event(args, event="done", status="already", boot=here, tmux=have)
+        return 0
+    path = Path(args.file) if args.file else previous_record(required=False)
+    if path is None:
+        log(f"no record of an earlier boot in {BOOTS}: nothing to restore")
+        sessions, todo = [], []
+    else:
+        sessions, data = load(path)
+        if args.only:
+            sessions = [s for s in sessions if s["name"] in args.only]
+        log(f"{time.strftime('%F %T')} record {path} ({data.get('saved', '?')}): {len(sessions)} sessions")
+        if args.only and len(sessions) < len(set(args.only)):
+            log("  not in this record: " + " ".join(sorted(set(args.only) - {s["name"] for s in sessions})))
+        todo = []
+        for s in sessions:
+            if s["id"] in live:
+                log(f"  running   {s['name']} (as {live[s['id']]['name']})")
+            elif s["name"] in have:
+                log(f"  skip      {s['name']}: a tmux session with that name exists but runs something else")
+            elif not shutil.which(s["kind"]):
+                todo.append(s)
+                log(f"  start     {s['name']}  {s['kind']} {s['id']}  {s['cwd']}  (WILL FAIL: {s['kind']} is not in PATH here)")
+            else:
+                todo.append(s)
+                log(f"  start     {s['name']}  {s['kind']} {s['id']}  {s['cwd']}")
     if args.dry_run:
-        return
-    failed = []
+        event(args, event="done", status="dry-run", boot=here, tmux=have, todo=[s["name"] for s in todo])
+        return 0
+    started, failed = [], []
     for i, s in enumerate(todo):
         # One slow or failing session must never stop the rest: right after boot the load is high and
         # tmux can take many seconds to answer.
         try:
+            if not shutil.which(s["kind"]):
+                raise RuntimeError(f"{s['kind']} is not in PATH")
             cwd = s["cwd"] if os.path.isdir(s["cwd"]) else str(HOME)
             r = subprocess.run(["tmux", "new-session", "-d", "-s", s["name"], "-c", cwd, "-e", "COLORTERM=truecolor",
                                 resume_command(s)], capture_output=True, text=True, timeout=90)
             if r.returncode and s["name"] not in tmux_sessions():
                 raise RuntimeError(r.stderr.strip() or f"exit {r.returncode}")
+            time.sleep(1)
+            if s["name"] not in tmux_sessions():  # tmux started it, but the agent exited at once
+                raise RuntimeError("its command exited right away")
             log(f"  {time.strftime('%T')} started   {s['name']}")
+            started.append(s["name"])
             if s["kind"] == "codex":
                 skip_codex_update(s["name"])
-            if not args.no_layout:
-                show_windows(["open", "--host", "local", s["name"]], timeout=60)  # visible as soon as it starts
+            event(args, event="started", name=s["name"])  # its window opens now, not after the last one
         except Exception as e:
             failed.append(s["name"])
             log(f"  {time.strftime('%T')} FAILED    {s['name']}: {e}")
@@ -358,19 +410,169 @@ def restore(args):
         snapshot()
     except Exception as e:
         log(f"  snapshot failed: {e}")
-    if not args.no_layout:
-        show_windows(["open", "--host", "local"])
-        show_windows(["layout"])
     if failed:
         log(f"  {len(failed)} failed: {' '.join(failed)}; run `agent-sessions restore` again to retry them")
-    else:
-        # Written only once everything started, so a run cut short by a crash is retried at the next login.
+    elif not args.only and not args.file:
+        # Written only once everything started, so a run cut short by a crash is retried later.
         marker.parent.mkdir(parents=True, exist_ok=True)
         marker.touch()
         for f in marker.parent.iterdir():
             if f != marker and f.stat().st_mtime < time.time() - 90 * 86400:
                 f.unlink(missing_ok=True)
     log(f"{time.strftime('%F %T')} restore done")
+    event(args, event="done", status="failed" if failed else "ok", boot=here, tmux=tmux_sessions(),
+          started=started, failed=failed)
+    return 1 if failed else 0
+
+
+# ------------------------------------------------------------------ every host
+SSH = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "ServerAliveInterval=15",
+       "-o", "ServerAliveCountMax=4"]
+
+
+def tmuxhosts():
+    """The module tmux-windows uses for ~/.config/dotfiles/tmux-hosts; it lives next to this file."""
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    try:
+        import tmuxhosts as th
+    except ImportError:
+        return None
+    return th
+
+
+def run_host(host, args, on_started=None):
+    """Run `restore --local` on one host, show what it prints, and return its closing event.
+
+    The status is ok, already, dry-run, failed, busy, or unreachable when the host gave no answer."""
+    opts = ["restore", "--local", "--events", "--gap", str(args.gap)]
+    opts += ["--dry-run"] * args.dry_run + ["--once-per-boot"] * args.once_per_boot
+    opts += (["--only", *args.only] if args.only else []) + (["--file", args.file] if args.file else [])
+    script = Path(__file__).resolve()
+    if host.local:
+        cmd = [sys.executable, str(script), *opts]
+    else:  # the host runs this very file from stdin, so its own copy may be older or missing
+        cmd = [*SSH, "--", host.dest, shlex.join(["python3", "-", *opts])]
+    done = None
+    with script.open("rb") as stdin, subprocess.Popen(cmd, stdin=stdin, stdout=subprocess.PIPE,
+                                                      stderr=subprocess.STDOUT, text=True, errors="replace") as proc:
+        last = ""
+        for line in proc.stdout:
+            line = line.rstrip("\n")
+            if not line.startswith(EVENT):
+                last = line.strip() or last
+                log(f"  {line}")
+                continue
+            try:
+                ev = json.loads(line[len(EVENT):])
+            except ValueError:
+                continue
+            if ev.get("event") == "done":
+                done = ev
+            elif ev.get("event") == "started" and on_started:
+                on_started(host, ev["name"])
+    if done is None:
+        done = {"status": "unreachable", "detail": last or f"exit {proc.returncode}"}
+        log(f"  UNREACHABLE: no result from {host.dest}; it is retried at the next login or by `watch`")
+    return done
+
+
+def pick_hosts(th, specs):
+    hosts = th.configured_hosts()
+    if not specs:
+        return hosts
+    picked = []
+    for spec in specs:
+        hit = [h for h in hosts if spec in (h.dest, h.address, h.tag) or spec == th.LOCAL and h.local]
+        if not hit:
+            sys.exit(f"{spec} is not in {th.HOSTS_FILE} ({' '.join(h.dest for h in hosts)})")
+        picked += [h for h in hit if h not in picked]
+    return picked
+
+
+def restore_hosts(args, hosts=None, windows="always"):
+    """Restore each host in turn, then show the windows. Returns {tag: closing event}."""
+    th = tmuxhosts()
+    if th is None:
+        sys.exit(f"tmuxhosts.py is not next to {Path(__file__).resolve()}; use `restore --local` for this machine alone")
+    hosts = pick_hosts(th, args.host) if hosts is None else hosts
+    sway = th.find_sway_socket()
+    if not args.dry_run:
+        STATE.mkdir(parents=True, exist_ok=True)
+        lock = open(STATE / "restore-hosts.lock", "w")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            log("another restore is running")
+            return {}
+    show = sway and not args.no_layout and not args.dry_run
+    results = {}
+    for host in hosts:
+        log(f"== .{host.tag} {host.dest}{' (this machine)' if host.local else ''}")
+        try:
+            results[host.tag] = run_host(
+                host, args, (lambda h, name: show_windows(["open", "--host", h.dest, name], timeout=60)) if show else None)
+        except Exception as e:  # one host must never stop the others
+            results[host.tag] = {"status": "unreachable", "detail": str(e)}
+            log(f"  FAILED on {host.dest}: {e}")
+    reachable = [h for h in hosts if results[h.tag]["status"] != "unreachable"]
+    if args.dry_run:
+        have = th.tmux_windows() if sway else {}
+        for host in reachable:
+            names = list(dict.fromkeys(results[host.tag].get("tmux", []) + results[host.tag].get("todo", [])))
+            missing = [n for n in names if (host.tag, n) not in have]
+            log(f"== windows .{host.tag}: " + (f"would open {len(missing)} of {len(names)}: {' '.join(missing)}" if sway
+                                              else f"{len(names)} sessions; no Sway on this machine, so no windows"))
+        return results
+    if show and (windows == "always" or any(r.get("started") for r in results.values())):
+        for host in reachable:
+            show_windows(["open", "--host", host.dest])
+        show_windows(["layout"])
+    bad = [f".{h.tag} {results[h.tag]['status']}" for h in hosts if results[h.tag]["status"] not in ("ok", "already")]
+    log(f"{time.strftime('%F %T')} all hosts done" + (": " + ", ".join(bad) if bad else ""))
+    return results
+
+
+def watch_hosts(state):
+    """From `watch`: restore a remote host whose boot id changed, i.e. one that rebooted while this
+    desktop stayed up. An unreachable host is asked again every minute, a failed restore every 10."""
+    global OUT
+    th = tmuxhosts()
+    remote = [h for h in th.configured_hosts() if not h.local] if th else []
+    due = []
+    for host in remote:
+        seen = state.setdefault(host.tag, {"boot": None, "next": 0, "down": False})
+        if time.time() < seen["next"]:
+            continue
+        try:
+            r = subprocess.run([*SSH, "-n", "--", host.dest, "cat /proc/sys/kernel/random/boot_id"],
+                               capture_output=True, text=True, timeout=20)
+            boot = r.stdout.strip() if r.returncode == 0 else None
+        except (OSError, subprocess.SubprocessError):
+            boot = None
+        if boot and boot != seen["boot"]:
+            due.append((host, boot))
+        if bool(boot) == seen["down"]:  # say it once when a host goes away or comes back
+            seen["down"] = not boot
+            with (STATE / "restore.log").open("a") as OUT:
+                log(f"{time.strftime('%F %T')} watch: {host.dest} is {'reachable again' if boot else 'unreachable'}")
+            OUT = sys.stdout
+    if not due:
+        return
+    args = argparse.Namespace(dry_run=False, once_per_boot=True, only=None, file=None, gap=8.0, no_layout=False)
+    STATE.mkdir(parents=True, exist_ok=True)
+    with (STATE / "restore.log").open("a") as OUT:
+        try:
+            log(f"{time.strftime('%F %T')} watch: restore check for {' '.join(h.dest for h, _ in due)}")
+            results = restore_hosts(args, [h for h, _ in due], windows="if-started")
+        finally:
+            OUT = sys.stdout
+    for host, boot in due:
+        status = results.get(host.tag, {}).get("status", "busy")
+        if status in ("ok", "already"):
+            state[host.tag]["boot"] = boot
+        elif status == "failed":
+            state[host.tag]["next"] = time.time() + 600
 
 
 # ------------------------------------------------------------------ windows
@@ -397,7 +599,10 @@ def main():
     ls = sub.add_parser("list")
     ls.add_argument("file", nargs="?")
     rs = sub.add_parser("restore")
-    rs.add_argument("--file")
+    rs.add_argument("--host", action="append", help="only this host from tmux-hosts (destination, address, tag or \"local\"); repeatable")
+    rs.add_argument("--local", action="store_true", help="this machine only, no windows (what restore runs on each host)")
+    rs.add_argument("--events", action="store_true", help=argparse.SUPPRESS)
+    rs.add_argument("--file", help="restore from this record instead of the last one (with --local)")
     rs.add_argument("--only", nargs="+")
     rs.add_argument("--dry-run", action="store_true")
     rs.add_argument("--no-layout", action="store_true")
@@ -408,19 +613,33 @@ def main():
     if a.cmd == "snapshot":
         log(f"{snapshot()} sessions recorded")
     elif a.cmd == "watch":
+        STATE.mkdir(parents=True, exist_ok=True)
+        lock = open(STATE / "watch.lock", "w")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            log("another watch is running")  # e.g. Sway's and the service's: one is enough
+            return
+        hosts = {}
         while True:
-            try:
-                snapshot()
-            except Exception as e:  # keep watching through a full disk or a tmux restart
-                print(f"agent-sessions: snapshot failed: {e}", file=sys.stderr, flush=True)
-            time.sleep(60)
+            for step in (snapshot, lambda: watch_hosts(hosts)):
+                try:
+                    step()
+                except Exception as e:  # keep watching through a full disk or a tmux restart
+                    print(f"agent-sessions: watch: {e}", file=sys.stderr, flush=True)
+                time.sleep(30)
     elif a.cmd == "list":
         sessions, data = load(a.file or previous_record())
         log(f"boot {data.get('boot')} saved {data.get('saved')}")
         for s in sessions:
             log(f"  {s['name']:32s} {s['kind']:6s} {s['id']}  {s['cwd']}")
     elif a.cmd == "restore":
-        restore(a)
+        if a.local:
+            sys.exit(restore_local(a))
+        if a.file and not a.host:
+            a.host = ["local"]  # a record file belongs to one machine
+        results = restore_hosts(a)
+        sys.exit(1 if any(r["status"] in ("failed", "unreachable") for r in results.values()) else 0)
 
 
 if __name__ == "__main__":
