@@ -7,9 +7,14 @@
                           (last) named one forward
   tmux-windows status --host HOST NAME
                           print the session's window as one JSON line; exit 13 if it has none
-  tmux-windows layout    workspace 1: stacked tmux windows on the left half, Vivaldi on the right,
-                          on the output named in ~/.config/dotfiles/agent-output (default: leftmost)
-  tmux-windows login      once per Sway login: open every session, wait for Vivaldi, then layout
+  tmux-windows layout     lay out workspace 1 on the agent monitor (~/.config/dotfiles/agent-output,
+                          else the first in ~/.config/dotfiles/layout, else the leftmost) with its preset:
+                            stack  tmux windows stacked on the left half, Vivaldi and MSGA tabbed on the right
+                            grid   2x4: the 6 most recently active Claude/Codex/omp sessions, the stack, Vivaldi
+                          KeePassXC and Obsidian float above it as one tabbed group
+  tmux-windows cycle      Super+Tab: the next preset for the focused monitor
+  tmux-windows login      once per Sway login: open every session, start KeePassXC and Obsidian, wait
+                          for Vivaldi and MSGA, then layout with the monitor's preset from the layout file
   tmux-windows watch      keep alert read status in step: focusing a red tab tells its host, which
                           clears the tab on every other desktop showing that session
   tmux-windows tags on|off   show / hide the host tag in tmux tab titles ("9 controller")
@@ -26,6 +31,7 @@ import os
 import re
 from pathlib import Path
 import shlex
+import shutil
 import subprocess
 import sys
 import time
@@ -36,6 +42,12 @@ import tmuxhosts as th  # noqa: E402
 
 RUNTIME = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
 OUTPUT_FILE = th.CONFIG_DIR / "agent-output"
+LAYOUT_FILE = th.CONFIG_DIR / "layout"
+STATE_FILE = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "tmux-windows/layout.json"
+PRESETS = ("stack", "grid")
+AGENTS = ("claude", "codex", "omp")
+WORKBENCH = ("obsidian", "keepassxc")  # one floating tabbed group, in this tab order
+WORKBENCH_RECT = (0.092, 0, 0.408, 0.52)  # x, y, width, height as parts of the agent monitor
 SELF = str(Path(__file__).resolve())
 
 
@@ -156,8 +168,20 @@ def cmd_status(a):
 
 
 # ------------------------------------------------------------------ layout
+def kind(node):
+    return (node.get("app_id") or node.get("window_properties", {}).get("class") or "").lower()
+
+
 def is_browser(node):
-    return "vivaldi" in (node.get("app_id") or node.get("window_properties", {}).get("class") or "").lower()
+    return "vivaldi" in kind(node)
+
+
+def is_msga(node):
+    return kind(node) == "msga"
+
+
+def is_workbench(node):
+    return any(app in kind(node) for app in WORKBENCH)
 
 
 def windows():
@@ -174,74 +198,222 @@ def wait_for(pred, seconds):
     return None
 
 
-def target_output():
-    outputs = [o for o in th.sway("-t", "get_outputs") if o.get("active")]
+def active_outputs():
+    return [o for o in th.sway("-t", "get_outputs") if o.get("active")]
+
+
+def description(o):
+    return f"{o['make']} {o['model']} {o['serial']}"
+
+
+def state_key(o):
+    return description(o) if o.get("serial", "Unknown") != "Unknown" else o["name"]
+
+
+def is_output(o, spec):
+    """A monitor given by connector (DP-2), Sway description ("LG Electronics LG ULTRAFINE 205N...") or serial."""
+    return spec in (o["name"], description(o), o.get("serial"))
+
+
+def configured_presets(outputs):
+    """{connector: preset} from ~/.config/dotfiles/layout, in file order."""
+    try:
+        lines = LAYOUT_FILE.read_text().splitlines()
+    except FileNotFoundError:
+        return {}
+    presets = {}
+    for line in lines:
+        spec, _, preset = line.split("#", 1)[0].strip().rpartition(" ")
+        if not spec and not preset:
+            continue
+        if preset not in PRESETS:
+            raise ValueError(f"Bad line in {LAYOUT_FILE}: {line!r} (presets: {', '.join(PRESETS)})")
+        for o in outputs:
+            if is_output(o, spec.strip()):
+                presets[o["name"]] = preset
+    return presets
+
+
+def target_output(outputs):
+    """The agent monitor: agent-output if connected, else the first one in the layout file, else the leftmost."""
     try:
         wanted = OUTPUT_FILE.read_text().strip()
     except FileNotFoundError:
         wanted = ""
-    if any(o["name"] == wanted for o in outputs):
-        return wanted
-    return min(outputs, key=lambda o: (o["rect"]["x"], o["rect"]["y"]))["name"]
+    hit = next((o for o in outputs if wanted and is_output(o, wanted)), None)
+    listed = list(configured_presets(outputs))
+    return hit or next((o for o in outputs if listed and o["name"] == listed[0]), None) \
+        or min(outputs, key=lambda o: (o["rect"]["x"], o["rect"]["y"]))
 
 
-def layout():
+def load_state():
+    try:
+        return json.loads(STATE_FILE.read_text())
+    except (FileNotFoundError, ValueError):
+        return {}
+
+
+def save_state(state):
+    STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    STATE_FILE.write_text(json.dumps(state, indent=1) + "\n")
+
+
+def stack_key(node):
+    return node["app_id"] if th.APP_ID.match(node.get("app_id") or "") else f"con:{node['id']}"
+
+
+def shown_stack(tree):
+    """Keys of the stacked group on workspace 1 holding the most tmux windows, top to bottom."""
+    best = []
+    for n, _, ws in th.walk(tree):
+        if ws == "1" and n.get("layout") == "stacked":
+            keys = [stack_key(c) for c in n["nodes"] if c.get("pid")]
+            if sum(k.startswith("tmux.") for k in keys) > sum(k.startswith("tmux.") for k in best):
+                best = keys
+    return best
+
+
+AGENT_PANES = ("tmux list-panes -a -F '#{session_activity} #{window_activity} #{pane_pid} #{session_name}'"
+               " && echo && ps -eo pid=,ppid=,args=")
+
+
+def agent_sessions():
+    """(tag, name) of tmux sessions running Claude, Codex or omp on any host, latest tmux activity first."""
+    found = {}
+    for host in th.configured_hosts():
+        try:
+            r = host.run(["sh", "-c", AGENT_PANES], timeout=10)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        panes, _, procs = r.stdout.partition("\n\n")
+        children, agents = {}, set()
+        for line in procs.splitlines():
+            pid, ppid, *argv = line.split()
+            children.setdefault(ppid, []).append(pid)
+            heads = [os.path.basename(a) for a in argv[:2]]
+            if heads and (heads[0] in AGENTS or heads[0] in ("node", "bun") and heads[1:] and heads[1] in AGENTS):
+                agents.add(pid)
+        for line in panes.splitlines():
+            session_activity, window_activity, pid, name = line.split(" ", 3)
+            tree = [pid]
+            for p in tree:
+                tree += children.get(p, [])
+            if agents.intersection(tree):
+                key = (host.tag, name)
+                found[key] = max(found.get(key, (0, 0)), (int(session_activity), int(window_activity)))
+    return sorted(found, key=found.get, reverse=True)
+
+
+def chain(cons):
+    """Put each container right after the one before it, in its parent."""
+    for prev, con in zip(cons, cons[1:]):
+        th.sway(f"[con_id={prev}] mark --add _agent_chain")
+        th.sway(f"[con_id={con}] move container to mark _agent_chain")
+    th.sway("unmark _agent_chain")
+
+
+def group(cons, layout):
+    """Wrap the first (placed) container in a group of this layout and add the rest after it."""
+    th.sway(f"[con_id={cons[0]}] splitv")
+    th.sway(f"[con_id={cons[0]}] focus")
+    th.sway(f"layout {layout}")
+    chain(cons)
+
+
+def place_workbench(wins, output):
+    """KeePassXC and Obsidian as one floating tabbed group in the upper left of workspace 1."""
+    wb = sorted((n for n, _, ws in wins if is_workbench(n) and ws != "__i3_scratch"),
+                key=lambda n: WORKBENCH.index(next(a for a in WORKBENCH if a in kind(n))))
+    if not wb:
+        return
+    parents = {p["id"]: p for n, p, _ in wins if n in wb}
+    p = next(iter(parents.values()))
+    if len(parents) > 1 or p.get("type") != "floating_con" or len(p["nodes"]) != len(wb):
+        first = wb[0]["id"]
+        th.sway(f"[con_id={first}] move container to workspace number 1")
+        th.sway(f"[con_id={first}] floating enable")
+        group([n["id"] for n in wb], "tabbed")
+        p = next(p for n, p, _ in windows() if n["id"] == first)
+    r = output["rect"]
+    x, y, w, h = (round(f * size) for f, size in zip(WORKBENCH_RECT, (r["width"], r["height"]) * 2))
+    th.sway(f"[con_id={p['id']}] move container to workspace number 1")
+    th.sway(f"[con_id={p['id']}] resize set {w} px {h} px")
+    th.sway(f"[con_id={p['id']}] move absolute position {r['x'] + x} {r['y'] + y}")
+
+
+def layout(output=None, preset=None, login=False):
+    """Lay out workspace 1 on the agent monitor (or this one) with its preset (or this one)."""
     need_sway()
     cmd = th.sway
+    outputs = active_outputs()
+    out = next((o for o in outputs if o["name"] == output), None) or target_output(outputs)
+    state = load_state()
+    if not preset:
+        saved = None if login else state.get("preset", {}).get(state_key(out))
+        preset = saved or configured_presets(outputs).get(out["name"], "stack")
+    tree = th.sway("-t", "get_tree")
+    if state.get("shown", "stack") == "stack" and not login and shown_stack(tree):
+        state["stack"] = shown_stack(tree)  # the order as the user left it
     order = {h.tag: i for i, h in enumerate(th.configured_hosts())}
-    wins = windows()
-    terms = [n["id"] for n, _, ws in sorted(
+    wins = [(n, p, ws) for n, p, ws in th.walk(tree) if n.get("pid") and n.get("type") == "con"]
+    terms = [n for n, _, ws in sorted(
         ((n, p, ws) for n, p, ws in wins if th.APP_ID.match(n.get("app_id") or "") and ws != "__i3_scratch"),
         key=lambda row: order.get(th.APP_ID.match(row[0]["app_id"])[1], 99))]
-    browser = next((n["id"] for n, _, ws in wins if is_browser(n) and ws == "1"), None) \
-        or next((n["id"] for n, _, _ in wins if is_browser(n)), None)
+    browser = next((n for n, _, ws in wins if is_browser(n) and ws == "1"), None) \
+        or next((n for n, _, _ in wins if is_browser(n)), None)
+    tabs = [n["id"] for n in [browser] if n] + [n["id"] for n, _, ws in wins if is_msga(n) and ws != "__i3_scratch"]
     # Anything else tiled on workspace 1 joins the stack instead of breaking the layout.
     for n, p, ws in wins:
-        if ws == "1" and n["id"] not in terms and n["id"] != browser and not (p and p.get("type") == "floating_con"):
-            terms.append(n["id"])
+        if ws == "1" and n not in terms and n["id"] not in tabs and not is_workbench(n) \
+                and not (p and p.get("type") == "floating_con"):
+            terms.append(n)
     if not terms:
         log("no tmux windows to lay out")
         return
-    output = target_output()
-    shown = {o["name"]: o.get("current_workspace") for o in th.sway("-t", "get_outputs") if o.get("active")}
-    for con in terms + ([browser] if browser else []):
+    saved = {k: i for i, k in enumerate(state.get("stack", []))}
+    terms.sort(key=lambda n: saved.get(stack_key(n), len(saved)))  # stable: the rest keep host order
+    tiles = []
+    if preset == "grid":
+        by_key = {n["app_id"]: n for n in terms}
+        tiles = [by_key[k] for k in (f"tmux.{tag}.{name}" for tag, name in agent_sessions()) if k in by_key][:6]
+    stack = [n["id"] for n in terms if n not in tiles]
+    cells = [n["id"] for n in tiles] + stack[:1] + tabs[:1]
+    rows = [cells[:4], cells[4:]] if preset == "grid" else [cells]
+    shown = {o["name"]: o.get("current_workspace") for o in outputs}
+    tiled_workbench = [n["id"] for n, p, ws in wins
+                       if is_workbench(n) and p.get("type") != "floating_con" and ws != "__i3_scratch"]
+    for con in stack + [n["id"] for n in tiles] + tabs + tiled_workbench:
         cmd(f"[con_id={con}] move container to workspace agent-staging")
     cmd("workspace number 1")
-    cmd(f"move workspace to output {output}")
-    first = terms[0]
-    if browser:
-        cmd(f"[con_id={browser}] move container to workspace number 1")
-        cmd(f"[con_id={browser}] focus")
-        cmd("layout splith")
-    cmd(f"[con_id={first}] move container to workspace number 1")
-    if browser:
-        ws1 = next(n for n, _, _ in th.walk(th.sway("-t", "get_tree")) if n.get("type") == "workspace" and n["name"] == "1")
-        ids = [c["id"] for c in ws1["nodes"]]
-        if ids.index(first) > ids.index(browser):
-            cmd(f"[con_id={first}] move left")
-    cmd(f"[con_id={first}] splitv")
-    cmd(f"[con_id={first}] focus")
-    cmd("layout stacking")
-    cmd(f"[con_id={first}] mark --add _agent_stack")
-    for con in terms[1:]:
-        cmd(f"[con_id={con}] move container to mark _agent_stack")
-        cmd(f"[con_id={con}] mark --add _agent_stack")  # the next one goes after this one: keeps the order
-    cmd("unmark _agent_stack")
-    if browser:
-        cmd(f"[con_id={first}] focus")
-        cmd("focus parent")
-        cmd("resize set width 50 ppt")
+    cmd(f"move workspace to output {out['name']}")
+    place_workbench(windows(), out)
+    rows = [row for row in rows if row]
+    cmd(f"[con_id={rows[0][0]}] move container to workspace number 1")
+    cmd(f"[con_id={rows[0][0]}] splitv")
+    chain([row[0] for row in rows])  # rows top to bottom, then each row's cells left to right
+    for row in rows:
+        cmd(f"[con_id={row[0]}] splith")
+        chain(row)
+    if stack:
+        group(stack, "stacking")
+    if tabs:
+        group(tabs, "tabbed")
+        cmd(f"[con_id={tabs[0]}] focus")
+        if preset == "stack" and stack:
+            cmd(f"[con_id={stack[0]}] focus")
+            cmd("focus parent")
+            cmd("resize set width 50 ppt")
     # Other outputs go back to what they showed, never to the empty staging workspace.
     names = {w["name"] for w in th.sway("-t", "get_workspaces")}
-    for out, ws in shown.items():
-        current = next((o.get("current_workspace") for o in th.sway("-t", "get_outputs") if o["name"] == out), None)
-        if out == output or current != "agent-staging":
+    for name, ws in shown.items():
+        current = next((o.get("current_workspace") for o in th.sway("-t", "get_outputs") if o["name"] == name), None)
+        if name == out["name"] or current != "agent-staging":
             continue
         if ws in names and ws not in ("1", "agent-staging"):
             back = ws
         else:
             back = str(next(n for n in range(2, 100) if str(n) not in names))
-        cmd(f"focus output {out}")
+        cmd(f"focus output {name}")
         cmd(f"workspace {back}")
         names.add(back)
     # Anything else left in staging (e.g. a second browser window) goes where staging was shown.
@@ -250,14 +422,52 @@ def layout():
         home = next((o.get("current_workspace") for o in th.sway("-t", "get_outputs")
                      if o["name"] == staged["output"]), None) or "2"
         cmd(f'[workspace="^agent-staging$"] move container to workspace {home}')
-    cmd(f"[con_id={first}] focus")
-    log(f"workspace 1 on {output}: {len(terms)} terminals stacked" + (" | Vivaldi" if browser else ""))
+    cmd(f"[con_id={cells[0]}] focus")
+    state.setdefault("preset", {})[state_key(out)] = preset
+    state["shown"] = preset
+    save_state(state)
+    log(f"workspace 1 on {out['name']}: {preset}, " + ", ".join(
+        [f"{len(tiles)} sessions tiled: " + " ".join(th.APP_ID.match(n["app_id"])[2] for n in tiles)] * bool(tiles)
+        + [f"{len(stack)} windows stacked"] + [f"{len(tabs)} tabbed"] * bool(tabs)))
+
+
+def cmd_cycle(a):
+    """Super+Tab: the next preset for workspace 1 on the focused monitor (if it shows it or is configured)."""
+    need_sway()
+    lock = single("cycle")
+    outputs = active_outputs()
+    holder = next((w["output"] for w in th.sway("-t", "get_workspaces") if w["name"] == "1"), None)
+    focused = next((o for o in outputs if o.get("focused")), None)
+    out = focused if focused and (focused["name"] == holder or focused["name"] in configured_presets(outputs)) \
+        else next((o for o in outputs if o["name"] == holder), None) or target_output(outputs)
+    current = load_state().get("preset", {}).get(state_key(out)) \
+        or configured_presets(outputs).get(out["name"], "stack")
+    layout(out["name"], PRESETS[(PRESETS.index(current) + 1) % len(PRESETS)])
+    del lock
 
 
 def browser_expected():
     if any(is_browser(n) for n, _, _ in windows()):
         return True
     return subprocess.run(["systemctl", "--user", "--quiet", "is-enabled", "vivaldi-devtools.service"]).returncode == 0
+
+
+def start_workbench():
+    """Start KeePassXC and Obsidian where installed and not yet running; return how many are installed."""
+    flatpaks = subprocess.run(["flatpak", "list", "--app", "--columns=application"], capture_output=True,
+                              text=True).stdout.split() if shutil.which("flatpak") else []
+    count = 0
+    for app, flatpak, appimages in (("keepassxc", "org.keepassxc.KeePassXC", []), ("obsidian", "md.obsidian.Obsidian",
+                                    Path.home().glob("Applications/Obsidian*.AppImage"))):
+        commands = [app] * bool(shutil.which(app)) + [shlex.quote(str(p)) for p in sorted(appimages)[-1:]] \
+            + [f"flatpak run {flatpak}"] * (flatpak in flatpaks)
+        if not commands:
+            continue
+        count += 1
+        if subprocess.run(["pgrep", "-xu", str(os.getuid()), app], capture_output=True).returncode:
+            th.sway("exec", commands[0])
+            log(f"  started {app}")
+    return count
 
 
 def cmd_login(a):
@@ -267,6 +477,7 @@ def cmd_login(a):
     if marker.exists() and not a.again:
         return
     marker.touch()
+    workbench = start_workbench()
     for host in th.configured_hosts():
         deadline = time.time() + (0 if host.local else 60)  # the network may still be coming up
         while (sessions := _try_sessions(host)) is None and time.time() < deadline:
@@ -277,7 +488,10 @@ def cmd_login(a):
             log(f"  {host.dest}: unreachable, skipped")
     if browser_expected() and wait_for(lambda: any(is_browser(n) for n, _, _ in windows()), 60):
         time.sleep(2)  # let it map its restored windows before one is moved
-    layout()
+    if os.access(Path.home() / ".local/bin/msga", os.X_OK):  # started by 95-msga.conf
+        wait_for(lambda: any(is_msga(n) for n, _, _ in windows()), 60)
+    wait_for(lambda: sum(is_workbench(n) for n, _, _ in windows()) >= workbench, 30)
+    layout(login=True)
     del lock
 
 
@@ -373,6 +587,7 @@ def main():
     p.add_argument("--host", required=True)
     p.add_argument("name")
     sub.add_parser("layout")
+    sub.add_parser("cycle")
     p = sub.add_parser("login")
     p.add_argument("--again", action="store_true", help="run even if it already ran for this Sway")
     sub.add_parser("watch")
@@ -387,8 +602,8 @@ def main():
     p.add_argument("name")
     a = ap.parse_args()
     try:
-        {"open": cmd_open, "status": cmd_status, "layout": lambda a: layout(), "login": cmd_login, "watch": cmd_watch,
-         "tags": cmd_tags, "urgent": cmd_urgent, "attach": cmd_attach}[a.cmd](a)
+        {"open": cmd_open, "status": cmd_status, "layout": lambda a: layout(), "cycle": cmd_cycle,
+         "login": cmd_login, "watch": cmd_watch, "tags": cmd_tags, "urgent": cmd_urgent, "attach": cmd_attach}[a.cmd](a)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as e:
         sys.exit(f"tmux-windows {a.cmd}: {e}")
 

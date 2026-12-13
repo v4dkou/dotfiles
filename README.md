@@ -65,6 +65,7 @@ in `~/.config/dotfiles/keep-local`. Per-machine Sway settings, such as outputs, 
 | Move the current tab to the first / last position in its group | `Super+Shift+Home` / `Super+Shift+End` |
 | Find a tmux session on any host and bring its Foot window forward | `Super+t` |
 | Show which host each tmux tab belongs to (`9 controller`) | Hold `Super+\`` |
+| Switch workspace 1 on this monitor between the stack and grid layouts | `Super+Tab` |
 | Switch to the next / previous workspace | Hold the middle button away from tabs and borders, then flick left / right |
 | Click by tapping | Tap the touchpad |
 | Switch between US and Russian keyboard layouts | `Alt+Shift` or `Ctrl+Space` |
@@ -111,11 +112,28 @@ to see it on the tabs. Sessions on this machine attach directly, the rest over
 SSH, and a window reconnects by itself after a network drop. With no file, only
 this machine's sessions are shown.
 
-At login, `tmux-windows login` opens a window for every session. It then lays
-out workspace 1 with the tmux windows stacked on the left half and Vivaldi on the
-right. The output is the one named in `~/.config/dotfiles/agent-output`, or the
-leftmost. `tmux-windows open`, `tmux-windows layout` and `tmux-windows --help`
-work at any time.
+At login, `tmux-windows login` opens a window for every session and starts
+KeePassXC and Obsidian if they are installed. It then lays out workspace 1 on the
+agent monitor: the one named in `~/.config/dotfiles/agent-output` (connector,
+Sway output description or serial), else the first one listed in
+`~/.config/dotfiles/layout`, else the leftmost. That file gives each listed
+monitor its preset, one line per monitor:
+
+```
+DP-2 stack
+Dell Inc. DELL U2720Q 8LXMZ13 grid
+```
+
+- `stack` (the default): the tmux windows stacked on the left half, Vivaldi and
+  MSGA as tabs on the right.
+- `grid`: a 2×4 grid of the six Claude, Codex or omp sessions with the latest tmux
+  activity, a stack of all other windows, and Vivaldi with MSGA.
+
+`Super+Tab` switches between them and remembers the choice in
+`~/.local/state/tmux-windows`. The stack comes back in the order you left it.
+KeePassXC and Obsidian float above either layout as one tabbed group in the upper
+left. `tmux-windows open`, `tmux-windows layout` and `tmux-windows --help` work at
+any time.
 
 When Claude Code or Codex needs you, its session's tab turns red on every desktop
 that shows it. Focusing the tab on one desktop clears it everywhere. A desktop that
