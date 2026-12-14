@@ -132,8 +132,16 @@ Dell Inc. DELL U2720Q 8LXMZ13 grid stack=4 browser=8
   cell (`stack=1`) and the browser in the bottom-left one (`browser=5`). Set either
   at the end of the line.
 
-`Super+Tab` switches between them and remembers the choice in
-`~/.local/state/tmux-windows`. The stack comes back in the order you left it.
+`Super+Tab` switches between them. Each layout comes back the way you last left
+it: rearrange the cells, move the stack or browser cell, split a group (say, two
+Vivaldi windows one above the other), resize, or pick other tabs, and switching
+away and back restores all of it, including the stack's order and each group's
+selected tab. The grid's session cells still take the most recently active
+sessions. The settings above only shape a layout until you change it yourself.
+`tmux-windows watch`, which is always running, handles the key and records your
+changes, so switching never waits for the disk. Its state is kept in
+`$XDG_RUNTIME_DIR` and copied to `~/.local/state/tmux-windows`. Delete that copy
+to go back to the defaults.
 KeePassXC and Obsidian float above either layout as one tabbed group in the upper
 left. `tmux-windows open`, `tmux-windows layout` and `tmux-windows --help` work at
 any time.

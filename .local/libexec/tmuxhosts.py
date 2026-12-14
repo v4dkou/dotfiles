@@ -163,6 +163,34 @@ def ipc(kind, payload=""):
     return json.loads(body)
 
 
+def subscribe(events):
+    """A connected socket subscribed to these Sway events; read them with read_event()."""
+    import socket as sock
+    import struct
+    s = sock.socket(sock.AF_UNIX, sock.SOCK_STREAM)
+    s.connect(os.environ["SWAYSOCK"])
+    data = json.dumps(events).encode()
+    s.sendall(b"i3-ipc" + struct.pack("=II", len(data), 2) + data)
+    read_event(s)  # the {"success": true} reply
+    return s
+
+
+def read_event(s):
+    """(event type number without the high bit, payload) from a subscribed socket."""
+    import struct
+
+    def exact(n):
+        buf = bytearray()
+        while len(buf) < n:
+            chunk = s.recv(n - len(buf))
+            if not chunk:
+                raise OSError("Sway closed the IPC socket")
+            buf += chunk
+        return bytes(buf)
+    size, kind = struct.unpack("=II", exact(14)[6:])
+    return kind & 0x7FFFFFFF, json.loads(exact(size))
+
+
 def sway(*args, check=True):
     """sway("-t", "get_tree") for a query; otherwise the args form one command (several, joined by ";")."""
     if args[:1] == ("-t",):
