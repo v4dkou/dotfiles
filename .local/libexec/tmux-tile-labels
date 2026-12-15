@@ -1,0 +1,92 @@
+#!/usr/bin/env python3
+"""While Super+` is held: label each tiled tmux window that has no title bar (grid tiles) with
+"<host tag> <title>", in an overlay that takes no input and resizes nothing.
+
+Started by `tmux-windows tags on`, stopped by `tmux-windows tags off`; exits by itself after
+SAFETY_SECONDS in case the key release never arrives.
+"""
+import json
+import re
+import subprocess
+import sys
+
+import cairo
+import gi
+
+gi.require_version("Gdk", "3.0")
+gi.require_version("Gtk", "3.0")
+gi.require_version("GtkLayerShell", "0.1")
+from gi.repository import Gdk, GLib, Gtk, GtkLayerShell  # noqa: E402
+
+APP_ID = re.compile(r"^tmux\.(\d+)\.([A-Za-z0-9_-]+)$")
+SAFETY_SECONDS = 30
+INSET = 6
+CSS = b"""
+window { background-color: rgba(18, 18, 18, 0.92); border: 1px solid #5a5a5a; }
+label { color: #ffffff; font: bold 13pt monospace; padding: 3px 10px; }
+"""
+
+
+def untitled_tiles(tree, every=False):
+    """(output rect, window rect, text) for each visible tmux window under a plain split
+    (every visible one with --all, for checking the look outside grid)."""
+    found = []
+
+    def walk(node, parent, output):
+        if node.get("type") == "output":
+            output = node["rect"]
+        m = APP_ID.match(node.get("app_id") or "")
+        if m and node.get("visible") and parent and (every or parent.get("layout") in ("splith", "splitv")):
+            found.append((output, node["rect"], f"{m[1]} {node.get('name') or m[2]}"))
+        for child in node.get("nodes", []):  # floating windows keep their own title bars
+            walk(child, node, output)
+
+    walk(tree, None, None)
+    return found
+
+
+def monitor_at(display, rect):
+    for i in range(display.get_n_monitors()):
+        monitor = display.get_monitor(i)
+        g = monitor.get_geometry()
+        if (g.x, g.y) == (rect["x"], rect["y"]):
+            return monitor
+    return None
+
+
+def label_window(monitor, output, rect, text):
+    win = Gtk.Window()
+    GtkLayerShell.init_for_window(win)
+    GtkLayerShell.set_layer(win, GtkLayerShell.Layer.OVERLAY)
+    GtkLayerShell.set_keyboard_mode(win, GtkLayerShell.KeyboardMode.NONE)
+    GtkLayerShell.set_exclusive_zone(win, -1)  # margins count from the output's edge, not the bar's
+    if monitor:
+        GtkLayerShell.set_monitor(win, monitor)
+    for edge, margin in ((GtkLayerShell.Edge.TOP, rect["y"] - output["y"] + INSET),
+                         (GtkLayerShell.Edge.LEFT, rect["x"] - output["x"] + INSET)):
+        GtkLayerShell.set_anchor(win, edge, True)
+        GtkLayerShell.set_margin(win, edge, margin)
+    win.add(Gtk.Label(label=text))
+    win.connect("realize", lambda w: w.input_shape_combine_region(cairo.Region()))  # clicks pass through
+    win.show_all()
+
+
+def main():
+    tree = json.loads(subprocess.run(["swaymsg", "-t", "get_tree"], capture_output=True,
+                                     text=True, check=True).stdout)
+    tiles = untitled_tiles(tree, every="--all" in sys.argv[1:])
+    if not tiles:
+        return
+    provider = Gtk.CssProvider()
+    provider.load_from_data(CSS)
+    screen = Gdk.Screen.get_default()
+    Gtk.StyleContext.add_provider_for_screen(screen, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+    display = Gdk.Display.get_default()
+    for output, rect, text in tiles:
+        label_window(monitor_at(display, output), output, rect, text)
+    GLib.timeout_add_seconds(SAFETY_SECONDS, Gtk.main_quit)
+    Gtk.main()
+
+
+if __name__ == "__main__":
+    main()

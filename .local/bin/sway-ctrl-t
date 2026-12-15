@@ -1,0 +1,348 @@
+#!/usr/bin/env python3
+"""Ctrl+T in apps that don't use it opens a tab in the closest Vivaldi window.
+
+Wayland can't tell whether an app handled a key, so "doesn't use Ctrl+T" is a
+list of app_ids (or X11 classes) passed to `watch`. While one of them has focus,
+the watcher binds Ctrl+T to `sway-ctrl-t open`; any other window gets the real
+key, because then nothing is bound.
+
+  sway-ctrl-t watch APP_ID...   keep the binding in step with focus (exec_always)
+  sway-ctrl-t open [--dry-run]  open the tab (what the binding runs)
+
+Target: the closest Vivaldi window with several tabs (same tab group/split,
+then workspace, output, anywhere; ties go to the most recently focused), else
+the closest single-tab one, else start Vivaldi. Tab counts and the new tab go
+through Vivaldi's DevTools port on 127.0.0.1 when it is open.
+"""
+import base64
+import json
+import os
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import time
+import urllib.request
+
+BINDING = "--to-code Ctrl+t"
+CDP = os.environ.get("SWAY_CTRL_T_CDP", "http://127.0.0.1:9222")
+STATE_DIR = os.path.expanduser("~/.local/state/sway-ctrl-t")
+PIDFILE = os.path.join(STATE_DIR, "watch.pid")
+APPS_FILE = os.path.join(STATE_DIR, "apps.json")
+LOG = os.path.join(STATE_DIR, "log")
+VIVALDI_IDS = {"vivaldi-stable", "vivaldi", "Vivaldi-stable", "Vivaldi"}
+
+
+def log(message):
+    os.makedirs(STATE_DIR, exist_ok=True)
+    with open(LOG, "a") as f:
+        f.write(f"{time.strftime('%F %T')} {message}\n")
+
+
+def swaymsg(*args):
+    return subprocess.run(["swaymsg", *args], capture_output=True, text=True, timeout=5).stdout
+
+
+def sway_command(command):
+    """Run a sway command; '--' keeps swaymsg from reading its flags as its own."""
+    reply = swaymsg("--", command)
+    try:
+        ok = all(r.get("success") for r in json.loads(reply))
+    except ValueError:
+        ok = False
+    if not ok:
+        log(f"sway refused {command!r}: {reply.strip()}")
+    return ok
+
+
+def sway_json(kind):
+    return json.loads(swaymsg("-t", kind))
+
+
+def app_of(node):
+    return node.get("app_id") or (node.get("window_properties") or {}).get("class")
+
+
+def focused_app():
+    tree = sway_json("get_tree")
+    stack = [tree]
+    while stack:
+        node = stack.pop()
+        if node.get("focused"):
+            return app_of(node)
+        stack.extend(node.get("nodes", []) + node.get("floating_nodes", []))
+    return None
+
+
+# ---------------------------------------------------------------- watch
+
+def replace_previous_watcher():
+    os.makedirs(STATE_DIR, exist_ok=True)
+    try:
+        old = int(open(PIDFILE).read())
+        with open(f"/proc/{old}/cmdline", "rb") as f:
+            if b"sway-ctrl-t" in f.read() and old != os.getpid():
+                os.kill(old, signal.SIGTERM)
+                for _ in range(50):  # let it exit before this one binds
+                    os.kill(old, 0)
+                    time.sleep(0.02)
+    except (OSError, ValueError):
+        pass
+    with open(PIDFILE, "w") as f:
+        f.write(str(os.getpid()))
+
+
+def watch(apps):
+    replace_previous_watcher()
+    with open(APPS_FILE, "w") as f:
+        json.dump(sorted(apps), f)
+    script = os.path.realpath(__file__)
+    bound = None
+
+    def sync(force=False):
+        nonlocal bound
+        want = focused_app() in apps
+        if want == bound and not force:
+            return
+        if want:
+            sway_command(f"bindsym --no-repeat {BINDING} exec {script} open")
+        elif bound is not None:
+            sway_command(f"unbindsym {BINDING}")
+        bound = want
+        log(f"{'bound' if want else 'unbound'} Ctrl+T ({focused_app()})")
+
+    # A reload drops the runtime binding by itself, and a replacing watcher
+    # syncs it again, so exiting leaves the binding alone.
+    def stop(*_):
+        events.terminate()
+        sys.exit(0)
+
+    events = subprocess.Popen(
+        ["swaymsg", "-m", "-t", "subscribe", '["window","workspace","shutdown"]'],
+        stdout=subprocess.PIPE, text=True)
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    sync(force=True)
+    for line in events.stdout:
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        change = event.get("change")
+        if change == "exit":  # sway is shutting down
+            return
+        if change == "reload":  # a reload drops runtime bindings
+            sync(force=True)
+        elif change in ("focus", "close", "new", "move", "floating"):
+            sync()
+
+
+# ---------------------------------------------------------------- DevTools
+
+def ws_call(url, method, params, timeout=3.0):
+    """One DevTools call over a minimal stdlib WebSocket client."""
+    host_port, path = url[len("ws://"):].split("/", 1)
+    host, port = host_port.rsplit(":", 1)
+    sock = socket.create_connection((host, int(port)), timeout=timeout)
+    try:
+        key = base64.b64encode(os.urandom(16)).decode()
+        sock.sendall((f"GET /{path} HTTP/1.1\r\nHost: {host_port}\r\nUpgrade: websocket\r\n"
+                      f"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\n"
+                      "Sec-WebSocket-Version: 13\r\n\r\n").encode())
+        reader = sock.makefile("rb")
+        if b" 101 " not in reader.readline():
+            raise OSError("websocket handshake refused")
+        while reader.readline() not in (b"\r\n", b""):
+            pass
+        payload = json.dumps({"id": 1, "method": method, "params": params}).encode()
+        header = bytes([0x81])
+        n = len(payload)
+        if n < 126:
+            header += bytes([0x80 | n])
+        elif n < 65536:
+            header += bytes([0x80 | 126]) + struct.pack(">H", n)
+        else:
+            header += bytes([0x80 | 127]) + struct.pack(">Q", n)
+        mask = os.urandom(4)
+        sock.sendall(header + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(payload)))
+        message = b""
+        while True:
+            first, second = reader.read(2)
+            length = second & 0x7F
+            if length == 126:
+                length = struct.unpack(">H", reader.read(2))[0]
+            elif length == 127:
+                length = struct.unpack(">Q", reader.read(8))[0]
+            data = reader.read(length)
+            if first & 0x0F == 0x8:
+                raise OSError("websocket closed")
+            message += data
+            if first & 0x80:
+                reply = json.loads(message)
+                message = b""
+                if reply.get("id") == 1:
+                    return reply
+    finally:
+        sock.close()
+
+
+def vivaldi_eval(expression):
+    """Run JS in Vivaldi's own UI page (has chrome.windows/tabs); None if unavailable."""
+    try:
+        with urllib.request.urlopen(f"{CDP}/json/list", timeout=2) as r:
+            targets = json.load(r)
+        main = next(t for t in targets if t.get("url", "").endswith("/main.html"))
+        reply = ws_call(main["webSocketDebuggerUrl"], "Runtime.evaluate",
+                        {"expression": expression, "awaitPromise": True, "returnByValue": True})
+        result = reply.get("result", {})
+        if "exceptionDetails" in result:
+            raise RuntimeError(result["exceptionDetails"].get("text"))
+        return result.get("result", {}).get("value")
+    except Exception as e:  # no DevTools, Vivaldi hung, API changed: fall back
+        log(f"devtools unavailable: {e!r}")
+        return None
+
+
+# ---------------------------------------------------------------- open
+
+def vivaldi_windows(tree):
+    """Each Vivaldi window with its ancestor path (root..window) and focus-recency path."""
+    found = []
+
+    def walk(node, path, recency):
+        if node.get("type") == "workspace" and node.get("name") == "__i3_scratch":
+            return
+        if node.get("pid") and app_of(node) in VIVALDI_IDS:
+            found.append((node, path + [node["id"]], recency))
+        focus_order = node.get("focus", [])
+        for child in node.get("nodes", []) + node.get("floating_nodes", []):
+            rank = focus_order.index(child["id"]) if child["id"] in focus_order else len(focus_order)
+            walk(child, path + [node["id"]], recency + [rank])
+
+    walk(tree, [], [])
+    return found
+
+
+def focused_path(tree):
+    def walk(node, path):
+        path = path + [node["id"]]
+        if node.get("focused"):
+            return path
+        for child in node.get("nodes", []) + node.get("floating_nodes", []):
+            hit = walk(child, path)
+            if hit:
+                return hit
+        return None
+    return walk(tree, []) or []
+
+
+def shared_depth(a, b):
+    depth = 0
+    for x, y in zip(a, b):
+        if x != y:
+            break
+        depth += 1
+    return depth
+
+
+def pair_windows(nodes, chrome_windows):
+    """{con id: Vivaldi window} by title, '<active tab> - Vivaldi'. A fresh tab's title may not
+    have reached sway yet, so if one window is left on each side, they are each other."""
+    paired = {}
+    for node in nodes:
+        title = node.get("name") or ""
+        matches = [w for w in chrome_windows if f"{w['active']} - Vivaldi" == title]
+        if len(matches) == 1 and matches[0] not in paired.values():
+            paired[node["id"]] = matches[0]
+    left_nodes = [n for n in nodes if n["id"] not in paired]
+    left_windows = [w for w in chrome_windows if w not in paired.values()]
+    if len(left_nodes) == 1 and len(left_windows) == 1:
+        paired[left_nodes[0]["id"]] = left_windows[0]
+    return paired
+
+
+def focused_vivaldi_window():
+    """Vivaldi's id for the window sway just focused, once Vivaldi has noticed (or None)."""
+    for _ in range(8):
+        window = vivaldi_eval("chrome.windows.getLastFocused().then(w => w.focused ? w.id : null)")
+        if window is not None:
+            return window
+        time.sleep(0.08)
+    return None
+
+
+def start_vivaldi():
+    unit = "vivaldi-devtools.service"
+    has_unit = subprocess.run(["systemctl", "--user", "cat", unit],
+                              capture_output=True).returncode == 0
+    if has_unit and subprocess.run(["systemctl", "--user", "is-active", "--quiet", unit]).returncode:
+        subprocess.run(["systemctl", "--user", "start", unit])
+        return f"started {unit}"
+    subprocess.Popen([os.path.expanduser("~/.local/bin/vivaldi")],
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    return "launched vivaldi"
+
+
+def open_tab(dry_run=False):
+    try:
+        apps = set(json.load(open(APPS_FILE)))
+    except (OSError, ValueError):
+        apps = set()
+    tree = sway_json("get_tree")
+    here = focused_path(tree)
+    if not dry_run and apps and focused_app() not in apps:
+        log(f"skip: focus moved to {focused_app()!r} before the key landed")
+        return
+
+    chrome_windows = vivaldi_eval(
+        "chrome.windows.getAll({populate:true}).then(ws => ws.filter(w => w.type == 'normal')"
+        ".map(w => ({id: w.id, n: w.tabs.length, active: (w.tabs.find(t => t.active) || {}).title})))"
+    ) or []
+
+    found = vivaldi_windows(tree)
+    paired = pair_windows([node for node, _, _ in found], chrome_windows)
+    candidates = []
+    for node, path, recency in found:
+        chrome = paired.get(node["id"])
+        tabs = chrome["n"] if chrome else 0  # unknown counts sort with single-tab windows
+        depth = shared_depth(here, path)
+        candidates.append(((tabs < 2, -depth, recency[depth - 1:] if depth else recency),
+                           node, chrome, tabs))
+    candidates.sort(key=lambda c: c[0])
+
+    if dry_run:
+        for key, node, chrome, tabs in candidates:
+            print(f"con {node['id']:>4} tabs={tabs or '?'} shared_depth={-key[1]} "
+                  f"window={chrome and chrome['id']} {node.get('name', '')[:60]}")
+        return
+
+    if not candidates:
+        log(f"no Vivaldi window: {start_vivaldi()}")
+        return
+    _, node, chrome, tabs = candidates[0]
+    sway_command(f"[con_id={node['id']}] focus")
+    window = chrome["id"] if chrome else (focused_vivaldi_window() if chrome_windows else None)
+    created = None
+    if window is not None:
+        created = vivaldi_eval(f"chrome.tabs.create({{windowId: {window}, active: true}}).then(t => t.id)")
+    if created is None:
+        # No DevTools or the window couldn't be matched: Vivaldi opens a URL from
+        # the command line in its last active window, which is now this one.
+        time.sleep(0.15)
+        subprocess.Popen([os.path.expanduser("~/.local/bin/vivaldi"), "chrome://newtab"],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    log(f"tab in con {node['id']} (tabs={tabs or '?'}, via {'devtools' if created is not None else 'command line'})")
+
+
+def main():
+    if len(sys.argv) >= 2 and sys.argv[1] == "watch":
+        watch(set(sys.argv[2:]))
+    elif len(sys.argv) >= 2 and sys.argv[1] == "open":
+        open_tab(dry_run="--dry-run" in sys.argv[2:])
+    else:
+        sys.exit(__doc__)
+
+
+if __name__ == "__main__":
+    main()

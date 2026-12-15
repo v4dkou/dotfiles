@@ -17,7 +17,8 @@
                           for Vivaldi and MSGA, then layout with the monitor's preset from the layout file
   tmux-windows watch      keep alert read status in step: focusing a red tab tells its host, which
                           clears the tab on every other desktop showing that session
-  tmux-windows tags on|off   show / hide the host tag in tmux tab titles ("9 controller")
+  tmux-windows tags on|off   show / hide the host tag in tmux tab titles ("9 controller"), and as
+                             labels over grid tiles, which have no title bar
   tmux-windows urgent HOST NAME on|off   used by tmux-alert on the host
   tmux-windows attach TAG NAME           what each window runs; reconnects after a network drop
 
@@ -32,6 +33,7 @@ import re
 from pathlib import Path
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -824,12 +826,36 @@ def cmd_watch(a):
 
 
 
+TILE_LABELS = Path(__file__).resolve().parent.parent / "libexec/tmux-tile-labels"
+TILE_LABELS_PID = RUNTIME / "tmux-tile-labels.pid"
+
+
+def show_tile_labels():
+    """Grid tiles have no title bar to carry the tag: an overlay labels them while the key is held."""
+    hide_tile_labels()
+    proc = subprocess.Popen([str(TILE_LABELS)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL, start_new_session=True)
+    TILE_LABELS_PID.write_text(str(proc.pid))
+
+
+def hide_tile_labels():
+    try:
+        pid = int(TILE_LABELS_PID.read_text())
+        if b"tmux-tile-labels" in Path(f"/proc/{pid}/cmdline").read_bytes():
+            os.kill(pid, signal.SIGTERM)
+    except (OSError, ValueError):
+        pass
+    TILE_LABELS_PID.unlink(missing_ok=True)
+
+
 def cmd_tags(a):
     need_sway()
     if a.state == "on":
+        show_tile_labels()
         for tag in {tag for tag, _ in th.tmux_windows()}:
             th.sway(f'[app_id="^tmux\\.{tag}\\."] title_format "{tag} %title"', check=False)
     else:
+        hide_tile_labels()
         th.sway('[app_id="^tmux\\."] title_format "%title"', check=False)
 
 
